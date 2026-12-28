@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <map>
+#include <set>
 
 using namespace geode::prelude;
 
@@ -14,7 +16,7 @@ namespace {
     struct Level {
         int id, position;
         bool legacy, twoPlayer;
-        std::string name, nlw;
+        std::string uuid, name, nlw;
         std::vector<std::string> tags;
         double enjoyment, gddl;
     };
@@ -43,6 +45,7 @@ namespace {
             l.legacy = item["status"].asString().unwrapOr("") == "Legacy"
                 || item["legacy"].asBool().unwrapOr(false);
             l.twoPlayer = item["two_player"].asBool().unwrapOr(false);
+            l.uuid = item["id"].asString().unwrapOr("");
             l.name = item["name"].asString().unwrapOr("?");
             l.nlw = item["nlw_tier"].asString().unwrapOr("-");
             l.enjoyment = item["edel_enjoyment"].asDouble().unwrapOr(-1.0);
@@ -87,6 +90,70 @@ namespace {
         });
     }
 
+    struct Tag {
+        std::string name, category;
+        int plat;
+    };
+    std::map<std::string, Tag> s_tags;
+    std::map<std::string, int> s_picked; // 1 = must have, 2 = must not have
+    std::set<std::string> s_tried;
+    bool s_tagBusy[2] = {};
+    int s_tagVersion = 0;
+
+    void loadTags(int plat) {
+        static async::TaskHolder<web::WebResponse>* holders[2] = {
+            new async::TaskHolder<web::WebResponse>, new async::TaskHolder<web::WebResponse>
+        };
+        for (auto const& l : s_lists[plat].levels) {
+            bool unknown = false;
+            for (auto const& id : l.tags) {
+                if (!s_tags.count(id) && !s_tried.count(id)) unknown = true;
+            }
+            if (!unknown) continue;
+            for (auto const& id : l.tags) s_tried.insert(id);
+            s_tagBusy[plat] = true;
+
+            auto req = web::WebRequest();
+            req.timeout(asp::Duration::fromSecs(20));
+            auto url = std::string("https://api.aredl.net/v2/api/")
+                + (plat ? "arepl" : "aredl") + "/levels/" + l.uuid;
+            holders[plat]->spawn(req.get(url), [plat](web::WebResponse res) {
+                if (res.ok()) {
+                    if (auto result = res.json()) {
+                        auto json = result.unwrap();
+                        if (json["tags"].isArray()) {
+                            for (auto const& t : json["tags"]) {
+                                s_tags[lower(t["id"].asString().unwrapOr(""))] = {
+                                    t["name"].asString().unwrapOr("?"),
+                                    t["category"].asString().unwrapOr("Other"), plat
+                                };
+                            }
+                        }
+                    }
+                }
+                s_tagVersion++;
+                Loader::get()->queueInMainThread([plat] { loadTags(plat); });
+            });
+            return;
+        }
+        s_tagBusy[plat] = false;
+        s_tagVersion++;
+    }
+
+    void dance(CCNode* parent, int face, CCPoint pos, float scale, float speed) {
+        auto frame = fmt::format("difficulty_{:02}_btn_001.png", face);
+        auto sprite = CCSprite::createWithSpriteFrameName(frame.c_str());
+        if (!sprite) return;
+        sprite->setPosition(pos);
+        sprite->setScale(scale);
+        sprite->setRotation(-15.f);
+        sprite->runAction(CCRepeatForever::create(CCSequence::create(
+            CCRotateTo::create(speed, 15.f), CCRotateTo::create(speed, -15.f), nullptr)));
+        sprite->runAction(CCRepeatForever::create(CCSequence::create(
+            CCMoveBy::create(speed / 2, { 0.f, 6.f }), CCMoveBy::create(speed / 2, { 0.f, -6.f }), nullptr)));
+        parent->addChild(sprite, 5);
+    }
+
     int bestPercent(int id) {
         auto level = GameLevelManager::sharedState()->getSavedLevel(id);
         return level ? level->m_normalPercent.value() : 0;
@@ -113,6 +180,79 @@ namespace {
     }
 }
 
+class TagPopup : public geode::Popup {
+    std::vector<std::string> m_ids;
+    std::vector<CCLabelBMFont*> m_labels;
+
+    void paint(int i) {
+        int mode = s_picked.count(m_ids[i]) ? s_picked[m_ids[i]] : 0;
+        m_labels[i]->setColor(mode == 1 ? ccColor3B{ 80, 255, 80 }
+            : mode == 2 ? ccColor3B{ 255, 80, 80 } : ccColor3B{ 255, 255, 255 });
+    }
+
+    bool setup(int plat) {
+        if (!Popup::init(440.f, 300.f, "GJ_square02.png")) return false;
+        this->setTitle(s_tagBusy[plat] ? "Tags (still loading, reopen)" : "Green = has, Red = hide");
+
+        std::map<std::string, std::vector<std::string>> groups;
+        for (auto const& [id, tag] : s_tags) {
+            if (tag.plat == plat) groups[tag.category].push_back(id);
+        }
+        int lines = 0;
+        for (auto const& [category, ids] : groups) lines += 1 + (static_cast<int>(ids.size()) + 4) / 5;
+        float step = std::min(22.f, 240.f / std::max(1, lines));
+
+        auto menu = CCMenu::create();
+        menu->setPosition(CCPointZero);
+        m_mainLayer->addChild(menu);
+
+        float y = 255.f;
+        for (auto const& [category, ids] : groups) {
+            auto header = CCLabelBMFont::create(category.c_str(), "goldFont.fnt");
+            header->setPosition({ 220.f, y });
+            header->setScale(0.55f);
+            m_mainLayer->addChild(header);
+            y -= step;
+            int column = 0;
+            for (auto const& id : ids) {
+                auto label = CCLabelBMFont::create(s_tags[id].name.c_str(), "bigFont.fnt");
+                label->limitLabelWidth(78.f, 0.4f, 0.1f);
+                auto button = CCMenuItemSpriteExtra::create(label, this, menu_selector(TagPopup::onTag));
+                button->setPosition({ 50.f + column * 85.f, y });
+                button->setTag(static_cast<int>(m_ids.size()));
+                menu->addChild(button);
+                m_ids.push_back(id);
+                m_labels.push_back(label);
+                this->paint(static_cast<int>(m_ids.size()) - 1);
+                if (++column == 5) { column = 0; y -= step; }
+            }
+            if (column != 0) y -= step;
+        }
+        return true;
+    }
+
+    void onTag(CCObject* sender) {
+        int i = static_cast<CCNode*>(sender)->getTag();
+        int mode = (s_picked.count(m_ids[i]) ? s_picked[m_ids[i]] : 0);
+        mode = (mode + 1) % 3;
+        if (mode == 0) s_picked.erase(m_ids[i]);
+        else s_picked[m_ids[i]] = mode;
+        s_tagVersion++;
+        this->paint(i);
+    }
+
+public:
+    static TagPopup* create(int plat) {
+        auto popup = new TagPopup;
+        if (popup->setup(plat)) {
+            popup->autorelease();
+            return popup;
+        }
+        delete popup;
+        return nullptr;
+    }
+};
+
 class ListPopup : public geode::Popup {
     static constexpr int PER_PAGE = 5;
 
@@ -128,11 +268,10 @@ class ListPopup : public geode::Popup {
     std::string m_query;
     Level m_first;
     bool m_hasFirst = false;
-    int m_plat = 0, m_filter = 0, m_page = 0, m_length = 0, m_skill = 0, m_min = 0, m_max = 0;
+    int m_plat = 0, m_filter = 0, m_page = 0, m_sort = 0, m_min = 0, m_max = 0, m_seen = 0;
 
     static constexpr char const* FILTERS[3] = { "All", "Beaten", "Not beaten" };
-    static constexpr char const* LENGTHS[6] = { "Any length", "Short", "Medium", "Long", "XL", "XXL" };
-    static constexpr char const* SKILLS[8] = { "Any skill", "High CPS", "Wave", "Ship", "Timings", "Memory", "Nerve Control", "Chokepoints" };
+    static constexpr char const* SORTS[3] = { "Hardest", "Most enjoyed", "GDDL tier" };
 
     TextInput* input(float width, char const* hint, float x) {
         auto box = TextInput::create(width, hint);
@@ -164,9 +303,9 @@ class ListPopup : public geode::Popup {
         makeButton(menu, "Search", { 318.f, 250.f }, this, menu_selector(ListPopup::onFind), 0.55f);
         makeButton(menu, "Refresh", { 394.f, 250.f }, this, menu_selector(ListPopup::onRefresh), 0.55f);
         makeButton(menu, "Classic/Plat", { 62.f, 220.f }, this, menu_selector(ListPopup::onType), 0.5f);
-        makeButton(menu, "Beaten", { 160.f, 220.f }, this, menu_selector(ListPopup::onFilter), 0.5f);
-        makeButton(menu, "Length", { 235.f, 220.f }, this, menu_selector(ListPopup::onLength), 0.5f);
-        makeButton(menu, "Skill", { 305.f, 220.f }, this, menu_selector(ListPopup::onSkill), 0.5f);
+        makeButton(menu, "Status", { 160.f, 220.f }, this, menu_selector(ListPopup::onFilter), 0.5f);
+        makeButton(menu, "Tags", { 235.f, 220.f }, this, menu_selector(ListPopup::onTags), 0.5f);
+        makeButton(menu, "Sort", { 305.f, 220.f }, this, menu_selector(ListPopup::onSort), 0.5f);
         makeButton(menu, "Clear", { 375.f, 220.f }, this, menu_selector(ListPopup::onClear), 0.5f);
         makeButton(menu, "<", { 25.f, 20.f }, this, menu_selector(ListPopup::onPrev), 0.6f);
         makeButton(menu, "Random", { 95.f, 20.f }, this, menu_selector(ListPopup::onRandom), 0.55f);
@@ -181,13 +320,23 @@ class ListPopup : public geode::Popup {
         m_rowMenu->setPosition(CCPointZero);
         m_mainLayer->addChild(m_rowMenu);
 
+        for (int i = 0; i < 5; i++) {
+            float y = 45.f + i * 52.f;
+            dance(m_mainLayer, i + 1, { -28.f, y }, 0.8f, 0.3f + i * 0.05f);
+            dance(m_mainLayer, i + 6, { 468.f, y }, 0.65f, 0.5f - i * 0.05f);
+        }
+        this->schedule(schedule_selector(ListPopup::onTick), 0.3f);
+
         this->load();
         return true;
     }
 
     void load() {
         m_status->setString("Loading...");
-        withList(m_request, m_plat, [this] { this->refresh(); });
+        withList(m_request, m_plat, [this] {
+            if (!s_tagBusy[m_plat]) loadTags(m_plat);
+            this->refresh();
+        });
     }
 
     bool matches(Level const& l) {
@@ -200,14 +349,11 @@ class ListPopup : public geode::Popup {
         if (m_min > 0 && l.position < m_min) return false;
         if (m_max > 0 && l.position > m_max) return false;
         if (!m_query.empty() && lower(l.name).find(m_query) == std::string::npos) return false;
-        auto has = [&l](std::string const& tag) {
-            for (auto const& t : l.tags) {
-                if (t == tag || (tag == "xxl" && t.find(tag) != std::string::npos)) return true;
-            }
-            return false;
-        };
-        if (m_length != 0 && !has(lower(LENGTHS[m_length]))) return false;
-        if (m_skill != 0 && !has(lower(SKILLS[m_skill]))) return false;
+        for (auto const& [id, mode] : s_picked) {
+            if (s_tags[id].plat != m_plat) continue;
+            bool has = std::find(l.tags.begin(), l.tags.end(), id) != l.tags.end();
+            if ((mode == 1 && !has) || (mode == 2 && has)) return false;
+        }
         return true;
     }
 
@@ -222,6 +368,11 @@ class ListPopup : public geode::Popup {
         this->clearRows();
         for (auto const& l : list.levels) {
             if (this->matches(l)) m_shown.push_back(l);
+        }
+        if (m_sort != 0) {
+            std::stable_sort(m_shown.begin(), m_shown.end(), [this](Level const& a, Level const& b) {
+                return m_sort == 1 ? a.enjoyment > b.enjoyment : a.gddl > b.gddl;
+            });
         }
         int count = static_cast<int>(m_shown.size());
         int pages = std::max(1, (count + PER_PAGE - 1) / PER_PAGE);
@@ -244,11 +395,7 @@ class ListPopup : public geode::Popup {
             card->setPosition({ 10.f, y - 14.5f });
             m_rows->addChild(card);
 
-            if (auto face = CCSprite::createWithSpriteFrameName("difficulty_10_btn_001.png")) {
-                face->setPosition({ 27.f, y });
-                face->setScale(0.45f);
-                m_rows->addChild(face);
-            }
+            dance(m_rows, 10, { 27.f, y - 3.f }, 0.42f, 0.3f + i * 0.04f);
 
             auto rank = l.legacy ? std::string("Legacy") : fmt::format("#{}", l.position);
             auto name = this->text(fmt::format("{}  {}", rank, l.name), "bigFont.fnt",
@@ -257,7 +404,9 @@ class ListPopup : public geode::Popup {
             if (beaten) name->setColor({ 120, 255, 120 });
 
             std::string info = beaten ? "BEATEN" : fmt::format("Best {}%", bestPercent(l.id));
-            for (auto const& t : l.tags) info += " | " + t;
+            for (auto const& id : l.tags) {
+                if (s_tags.count(id)) info += " | " + s_tags[id].name;
+            }
             auto sub = this->text(info, "chatFont.fnt", { 45.f, y - 7.f }, 290.f, 0.5f, m_rows);
             sub->setAnchorPoint({ 0.f, 0.5f });
             sub->setColor({ 255, 230, 120 });
@@ -269,8 +418,12 @@ class ListPopup : public geode::Popup {
         auto range = m_min > 0 || m_max > 0
             ? fmt::format("Rank {}-{}", std::max(1, m_min), m_max > 0 ? m_max : list.total)
             : std::string("All ranks");
-        auto summary = fmt::format("{} | {} | {} | {} | {}", m_plat ? "Platformer" : "Classic",
-            FILTERS[m_filter], LENGTHS[m_length], SKILLS[m_skill], range);
+        std::string picked;
+        for (auto const& [id, mode] : s_picked) {
+            if (s_tags[id].plat == m_plat) picked += (mode == 1 ? " +" : " -") + s_tags[id].name;
+        }
+        auto summary = fmt::format("{} | {} | {} | {} |{}", m_plat ? "Platformer" : "Classic",
+            FILTERS[m_filter], SORTS[m_sort], range, picked.empty() ? std::string(" All tags") : picked);
         m_summary->setString(summary.c_str());
         m_summary->limitLabelWidth(400.f, 0.35f, 0.1f);
 
@@ -297,16 +450,25 @@ class ListPopup : public geode::Popup {
         m_max = std::atoi(std::string(m_to->getString()).c_str());
         this->changed();
     }
+    void onTags(CCObject*) { TagPopup::create(m_plat)->show(); }
+    void onSort(CCObject*) { m_sort = (m_sort + 1) % 3; this->changed(); }
+    void onTick(float) {
+        if (m_seen == s_tagVersion || s_lists[m_plat].total == 0) return;
+        m_seen = s_tagVersion;
+        this->refresh();
+    }
     void onClear(CCObject*) {
         m_search->setString("");
         m_from->setString("");
         m_to->setString("");
         m_query.clear();
-        m_min = m_max = m_filter = m_length = m_skill = 0;
+        s_picked.clear();
+        m_min = m_max = m_filter = m_sort = 0;
         this->changed();
     }
     void onRefresh(CCObject*) {
         s_fetched[m_plat] = {};
+        s_tried.clear();
         this->clearRows();
         this->load();
     }
@@ -318,8 +480,6 @@ class ListPopup : public geode::Popup {
         this->load();
     }
     void onFilter(CCObject*) { m_filter = (m_filter + 1) % 3; this->changed(); }
-    void onLength(CCObject*) { m_length = (m_length + 1) % 6; this->changed(); }
-    void onSkill(CCObject*) { m_skill = (m_skill + 1) % 8; this->changed(); }
     void onPrev(CCObject*) { m_page--; this->refresh(); }
     void onNext(CCObject*) { m_page++; this->refresh(); }
     void onPlay(CCObject* sender) {
