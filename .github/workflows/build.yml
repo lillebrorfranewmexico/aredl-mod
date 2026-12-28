@@ -6,3 +6,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: geode-sdk/build-geode-mod@main
+        id: build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: geode-build-win
+          path: ${{ steps.build.outputs.build-output }}
