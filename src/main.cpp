@@ -15,6 +15,7 @@ namespace {
         int id, position;
         bool legacy, twoPlayer;
         std::string name, nlw;
+        std::vector<std::string> tags;
         double enjoyment, gddl;
     };
 
@@ -25,6 +26,11 @@ namespace {
 
     List s_lists[2]; // classic, platformer
     std::chrono::steady_clock::time_point s_fetched[2];
+
+    std::string lower(std::string s) {
+        for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    }
 
     bool parse(matjson::Value const& json, List& out) {
         if (!json.isArray()) return false;
@@ -41,6 +47,11 @@ namespace {
             l.nlw = item["nlw_tier"].asString().unwrapOr("-");
             l.enjoyment = item["edel_enjoyment"].asDouble().unwrapOr(-1.0);
             l.gddl = item["gddl_tier"].asDouble().unwrapOr(-1.0);
+            if (item["tags"].isArray()) {
+                for (auto const& tag : item["tags"]) {
+                    l.tags.push_back(lower(tag.asString().unwrapOr("")));
+                }
+            }
             if (!l.legacy) list.total = std::max(list.total, l.position);
             list.levels.push_back(l);
         }
@@ -85,11 +96,6 @@ namespace {
         return l.legacy ? std::string("Legacy") : fmt::format("{}/{}", l.position, total);
     }
 
-    std::string lower(std::string s) {
-        for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return s;
-    }
-
     std::string describe(Level const& l, int total) {
         auto num = [](double v) { return v < 0 ? std::string("-") : fmt::format("{:.0f}", v); };
         return fmt::format("<cy>{}</c>\nRank: {}\nGDDL tier: {}\nEnjoyment: {}\nNLW: {}\nYour best: {}%",
@@ -108,47 +114,72 @@ namespace {
 }
 
 class ListPopup : public geode::Popup {
-    static constexpr int PER_PAGE = 8;
+    static constexpr int PER_PAGE = 5;
 
     async::TaskHolder<web::WebResponse> m_request;
     TextInput* m_search = nullptr;
+    TextInput* m_from = nullptr;
+    TextInput* m_to = nullptr;
     CCMenu* m_rowMenu = nullptr;
-    CCNode* m_rowText = nullptr;
+    CCNode* m_rows = nullptr;
     CCLabelBMFont* m_status = nullptr;
+    CCLabelBMFont* m_summary = nullptr;
     std::vector<Level> m_shown;
     std::string m_query;
     Level m_first;
     bool m_hasFirst = false;
-    int m_plat = 0, m_filter = 0, m_page = 0;
+    int m_plat = 0, m_filter = 0, m_page = 0, m_length = 0, m_skill = 0, m_min = 0, m_max = 0;
+
+    static constexpr char const* FILTERS[3] = { "All", "Beaten", "Not beaten" };
+    static constexpr char const* LENGTHS[6] = { "Any length", "Short", "Medium", "Long", "XL", "XXL" };
+    static constexpr char const* SKILLS[8] = { "Any skill", "High CPS", "Wave", "Ship", "Timings", "Memory", "Nerve Control", "Chokepoints" };
+
+    TextInput* input(float width, char const* hint, float x) {
+        auto box = TextInput::create(width, hint);
+        box->setPosition({ x, 250.f });
+        box->setScale(0.8f);
+        m_mainLayer->addChild(box);
+        return box;
+    }
+
+    CCLabelBMFont* text(std::string const& value, char const* font, CCPoint pos, float width, float scale, CCNode* parent) {
+        auto label = CCLabelBMFont::create(value.c_str(), font);
+        label->setPosition(pos);
+        label->limitLabelWidth(width, scale, 0.1f);
+        parent->addChild(label);
+        return label;
+    }
 
     bool setup() {
-        if (!Popup::init(420.f, 280.f)) return false;
+        if (!Popup::init(440.f, 300.f, "GJ_square02.png")) return false;
         this->setTitle("AREDL List");
 
-        m_search = TextInput::create(150.f, "Name or rank");
-        m_search->setPosition({ 90.f, 236.f });
-        m_mainLayer->addChild(m_search);
+        m_search = input(150.f, "Name", 75.f);
+        m_from = input(75.f, "Rank", 183.f);
+        m_to = input(75.f, "To", 249.f);
 
         auto menu = CCMenu::create();
         menu->setPosition(CCPointZero);
         m_mainLayer->addChild(menu);
-        makeButton(menu, "Find", { 190.f, 236.f }, this, menu_selector(ListPopup::onFind));
-        makeButton(menu, "Classic/Plat", { 270.f, 236.f }, this, menu_selector(ListPopup::onType), 0.5f);
-        makeButton(menu, "Filter", { 355.f, 236.f }, this, menu_selector(ListPopup::onFilter));
-        makeButton(menu, "<", { 30.f, 22.f }, this, menu_selector(ListPopup::onPrev));
-        makeButton(menu, ">", { 390.f, 22.f }, this, menu_selector(ListPopup::onNext));
-        makeButton(menu, "Random", { 95.f, 22.f }, this, menu_selector(ListPopup::onRandom));
-        makeButton(menu, "My Stats", { 325.f, 22.f }, this, menu_selector(ListPopup::onStats));
+        makeButton(menu, "Search", { 318.f, 250.f }, this, menu_selector(ListPopup::onFind), 0.55f);
+        makeButton(menu, "Refresh", { 394.f, 250.f }, this, menu_selector(ListPopup::onRefresh), 0.55f);
+        makeButton(menu, "Classic/Plat", { 62.f, 220.f }, this, menu_selector(ListPopup::onType), 0.5f);
+        makeButton(menu, "Beaten", { 160.f, 220.f }, this, menu_selector(ListPopup::onFilter), 0.5f);
+        makeButton(menu, "Length", { 235.f, 220.f }, this, menu_selector(ListPopup::onLength), 0.5f);
+        makeButton(menu, "Skill", { 305.f, 220.f }, this, menu_selector(ListPopup::onSkill), 0.5f);
+        makeButton(menu, "Clear", { 375.f, 220.f }, this, menu_selector(ListPopup::onClear), 0.5f);
+        makeButton(menu, "<", { 25.f, 20.f }, this, menu_selector(ListPopup::onPrev), 0.6f);
+        makeButton(menu, "Random", { 95.f, 20.f }, this, menu_selector(ListPopup::onRandom), 0.55f);
+        makeButton(menu, "My Stats", { 345.f, 20.f }, this, menu_selector(ListPopup::onStats), 0.55f);
+        makeButton(menu, ">", { 415.f, 20.f }, this, menu_selector(ListPopup::onNext), 0.6f);
 
-        m_rowText = CCNode::create();
-        m_mainLayer->addChild(m_rowText);
+        m_summary = text("", "bigFont.fnt", { 220.f, 198.f }, 400.f, 0.35f, m_mainLayer);
+        m_status = text("", "goldFont.fnt", { 220.f, 20.f }, 150.f, 0.5f, m_mainLayer);
+        m_rows = CCNode::create();
+        m_mainLayer->addChild(m_rows);
         m_rowMenu = CCMenu::create();
         m_rowMenu->setPosition(CCPointZero);
         m_mainLayer->addChild(m_rowMenu);
-
-        m_status = CCLabelBMFont::create("", "goldFont.fnt");
-        m_status->setPosition({ 210.f, 22.f });
-        m_mainLayer->addChild(m_status);
 
         this->load();
         return true;
@@ -156,50 +187,97 @@ class ListPopup : public geode::Popup {
 
     void load() {
         m_status->setString("Loading...");
-        m_status->setScale(0.45f);
         withList(m_request, m_plat, [this] { this->refresh(); });
+    }
+
+    bool matches(Level const& l) {
+        if (m_filter != 0) {
+            bool beaten = bestPercent(l.id) >= 100;
+            if (m_filter == 1 && !beaten) return false;
+            if (m_filter == 2 && beaten) return false;
+        }
+        if ((m_min > 0 || m_max > 0) && l.legacy) return false;
+        if (m_min > 0 && l.position < m_min) return false;
+        if (m_max > 0 && l.position > m_max) return false;
+        if (!m_query.empty() && lower(l.name).find(m_query) == std::string::npos) return false;
+        auto has = [&l](std::string const& tag) {
+            for (auto const& t : l.tags) {
+                if (t == tag || (tag == "xxl" && t.find(tag) != std::string::npos)) return true;
+            }
+            return false;
+        };
+        if (m_length != 0 && !has(lower(LENGTHS[m_length]))) return false;
+        if (m_skill != 0 && !has(lower(SKILLS[m_skill]))) return false;
+        return true;
+    }
+
+    void clearRows() {
+        m_shown.clear();
+        m_rows->removeAllChildren();
+        m_rowMenu->removeAllChildren();
     }
 
     void refresh() {
         auto const& list = s_lists[m_plat];
-        m_shown.clear();
+        this->clearRows();
         for (auto const& l : list.levels) {
-            bool beaten = m_filter != 0 && bestPercent(l.id) >= 100;
-            if (m_filter == 1 && !beaten) continue;
-            if (m_filter == 2 && (beaten || l.legacy)) continue;
-            if (!m_query.empty() && lower(l.name).find(m_query) == std::string::npos
-                && std::to_string(l.position) != m_query) continue;
-            m_shown.push_back(l);
+            if (this->matches(l)) m_shown.push_back(l);
         }
-
-        int pages = std::max(1, (static_cast<int>(m_shown.size()) + PER_PAGE - 1) / PER_PAGE);
+        int count = static_cast<int>(m_shown.size());
+        int pages = std::max(1, (count + PER_PAGE - 1) / PER_PAGE);
         m_page = (m_page + pages) % pages;
-        m_rowText->removeAllChildren();
-        m_rowMenu->removeAllChildren();
 
-        for (int i = 0; i < PER_PAGE; i++) {
+        for (int i = 0; i < PER_PAGE && m_page * PER_PAGE + i < count; i++) {
             int index = m_page * PER_PAGE + i;
-            if (index >= static_cast<int>(m_shown.size())) break;
             auto const& l = m_shown[index];
-            float y = 205.f - i * 22.f;
+            float y = 172.f - i * 31.f;
+            bool beaten = bestPercent(l.id) >= 100;
 
-            auto text = fmt::format("{}  {}", l.legacy ? std::string("Legacy") : fmt::format("#{}", l.position), l.name);
-            auto label = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
-            label->setAnchorPoint({ 0.f, 0.5f });
-            label->setPosition({ 18.f, y });
-            label->limitLabelWidth(280.f, 0.4f, 0.1f);
-            if (bestPercent(l.id) >= 100) label->setColor({ 90, 255, 90 });
-            m_rowText->addChild(label);
+            // color by rank band
+            ccColor4B color = l.legacy ? ccc4(90, 90, 90, 210)
+                : l.position <= 75 ? ccc4(190, 30, 40, 210)
+                : l.position <= 150 ? ccc4(210, 100, 20, 210)
+                : l.position <= 500 ? ccc4(120, 40, 170, 210)
+                : l.position <= 1000 ? ccc4(30, 80, 180, 210)
+                : ccc4(20, 130, 120, 210);
+            auto card = CCLayerColor::create(color, 420.f, 29.f);
+            card->setPosition({ 10.f, y - 14.5f });
+            m_rows->addChild(card);
 
-            makeButton(m_rowMenu, "VS", { 335.f, y }, this, menu_selector(ListPopup::onCompare), 0.4f)->setTag(index);
-            makeButton(m_rowMenu, "Play", { 385.f, y }, this, menu_selector(ListPopup::onPlay), 0.4f)->setTag(index);
+            if (auto face = CCSprite::createWithSpriteFrameName("difficulty_10_btn_001.png")) {
+                face->setPosition({ 27.f, y });
+                face->setScale(0.45f);
+                m_rows->addChild(face);
+            }
+
+            auto rank = l.legacy ? std::string("Legacy") : fmt::format("#{}", l.position);
+            auto name = this->text(fmt::format("{}  {}", rank, l.name), "bigFont.fnt",
+                { 45.f, y + 6.f }, 290.f, 0.45f, m_rows);
+            name->setAnchorPoint({ 0.f, 0.5f });
+            if (beaten) name->setColor({ 120, 255, 120 });
+
+            std::string info = beaten ? "BEATEN" : fmt::format("Best {}%", bestPercent(l.id));
+            for (auto const& t : l.tags) info += " | " + t;
+            auto sub = this->text(info, "chatFont.fnt", { 45.f, y - 7.f }, 290.f, 0.5f, m_rows);
+            sub->setAnchorPoint({ 0.f, 0.5f });
+            sub->setColor({ 255, 230, 120 });
+
+            makeButton(m_rowMenu, "VS", { 365.f, y }, this, menu_selector(ListPopup::onCompare), 0.45f)->setTag(index);
+            makeButton(m_rowMenu, "Play", { 405.f, y }, this, menu_selector(ListPopup::onPlay), 0.45f)->setTag(index);
         }
 
-        char const* filters[] = { "All", "Beaten", "Not beaten" };
-        auto status = list.total == 0 ? std::string("AREDL unavailable") : fmt::format("{} {} {}/{}",
-            m_plat ? "Plat" : "Classic", filters[m_filter], m_page + 1, pages);
+        auto range = m_min > 0 || m_max > 0
+            ? fmt::format("Rank {}-{}", std::max(1, m_min), m_max > 0 ? m_max : list.total)
+            : std::string("All ranks");
+        auto summary = fmt::format("{} | {} | {} | {} | {}", m_plat ? "Platformer" : "Classic",
+            FILTERS[m_filter], LENGTHS[m_length], SKILLS[m_skill], range);
+        m_summary->setString(summary.c_str());
+        m_summary->limitLabelWidth(400.f, 0.35f, 0.1f);
+
+        auto status = list.total == 0 ? std::string("AREDL unavailable")
+            : fmt::format("{} levels  {}/{}", count, m_page + 1, pages);
         m_status->setString(status.c_str());
-        m_status->setScale(0.45f);
+        m_status->limitLabelWidth(150.f, 0.5f, 0.1f);
     }
 
     void openLevel(int id) {
@@ -208,30 +286,44 @@ class ListPopup : public geode::Popup {
         CCDirector::get()->pushScene(CCTransitionFade::create(0.5f, scene));
     }
 
-    void onFind(CCObject*) {
-        m_query = lower(std::string(m_search->getString()));
+    void changed() {
         m_page = 0;
         this->refresh();
+    }
+
+    void onFind(CCObject*) {
+        m_query = lower(std::string(m_search->getString()));
+        m_min = std::atoi(std::string(m_from->getString()).c_str());
+        m_max = std::atoi(std::string(m_to->getString()).c_str());
+        this->changed();
+    }
+    void onClear(CCObject*) {
+        m_search->setString("");
+        m_from->setString("");
+        m_to->setString("");
+        m_query.clear();
+        m_min = m_max = m_filter = m_length = m_skill = 0;
+        this->changed();
+    }
+    void onRefresh(CCObject*) {
+        s_fetched[m_plat] = {};
+        this->clearRows();
+        this->load();
     }
     void onType(CCObject*) {
         m_plat = 1 - m_plat;
         m_page = 0;
         m_hasFirst = false;
-        m_rowText->removeAllChildren();
-        m_rowMenu->removeAllChildren();
-        m_shown.clear();
+        this->clearRows();
         this->load();
     }
-    void onFilter(CCObject*) {
-        m_filter = (m_filter + 1) % 3;
-        m_page = 0;
-        this->refresh();
-    }
+    void onFilter(CCObject*) { m_filter = (m_filter + 1) % 3; this->changed(); }
+    void onLength(CCObject*) { m_length = (m_length + 1) % 6; this->changed(); }
+    void onSkill(CCObject*) { m_skill = (m_skill + 1) % 8; this->changed(); }
     void onPrev(CCObject*) { m_page--; this->refresh(); }
     void onNext(CCObject*) { m_page++; this->refresh(); }
     void onPlay(CCObject* sender) {
-        int index = static_cast<CCNode*>(sender)->getTag();
-        this->openLevel(m_shown[index].id);
+        this->openLevel(m_shown[static_cast<CCNode*>(sender)->getTag()].id);
     }
     void onRandom(CCObject*) {
         if (!m_shown.empty()) this->openLevel(m_shown[std::rand() % m_shown.size()].id);
