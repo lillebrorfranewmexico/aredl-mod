@@ -63,9 +63,16 @@ class $modify(AredlInfoLayer, LevelInfoLayer) {
         bool extreme = level->m_stars.value() == 10 && level->m_demonDifficulty == 6;
         if (!extreme) return true;
 
-        auto label = CCLabelBMFont::create("AREDL ...", "bigFont.fnt");
+        auto mod = Mod::get();
+        auto font = mod->getSettingValue<std::string>("font");
+        char const* fontFile = font == "Gold" ? "goldFont.fnt"
+            : font == "Chat" ? "chatFont.fnt" : "bigFont.fnt";
+
+        auto label = CCLabelBMFont::create("AREDL ...", fontFile);
         label->setAlignment(kCCTextAlignmentCenter);
-        label->setScale(0.35f);
+        label->setScale(static_cast<float>(mod->getSettingValue<double>("size")));
+        label->setColor(mod->getSettingValue<ccColor3B>("color"));
+        label->setOpacity(static_cast<GLubyte>(mod->getSettingValue<int64_t>("opacity")));
         label->setAnchorPoint({ 0.5f, 0.f });
 
         auto size = CCDirector::get()->getWinSize();
@@ -73,6 +80,8 @@ class $modify(AredlInfoLayer, LevelInfoLayer) {
         if (m_difficultySprite) {
             pos = m_difficultySprite->getPosition() + CCPoint { 0.f, 34.f };
         }
+        pos.x += static_cast<float>(mod->getSettingValue<double>("x-offset"));
+        pos.y += static_cast<float>(mod->getSettingValue<double>("y-offset"));
         label->setPosition(pos);
         label->setID("aredl-label"_spr);
         this->addChild(label, 20);
@@ -91,7 +100,7 @@ class $modify(AredlInfoLayer, LevelInfoLayer) {
             : "https://api.aredl.net/v2/api/aredl/levels";
 
         auto req = web::WebRequest();
-    req.timeout(asp::Duration::fromSecs(20));
+        req.timeout(asp::Duration::fromSecs(20));
 
         // the holder cancels the request if you leave the page
         m_fields->request.spawn(req.get(url), [this, &list](web::WebResponse res) {
