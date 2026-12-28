@@ -91,7 +91,7 @@ class $modify(AredlInfoLayer, LevelInfoLayer) {
             : "https://api.aredl.net/v2/api/aredl/levels";
 
         auto req = web::WebRequest();
-        req.timeout(std::chrono::seconds(20));
+    req.timeout(asp::Duration::fromSecs(20));
 
         // the holder cancels the request if you leave the page
         m_fields->request.spawn(req.get(url), [this, &list](web::WebResponse res) {
