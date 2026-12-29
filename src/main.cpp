@@ -366,7 +366,7 @@ class GamesPopup : public geode::Popup {
         say(m_head, "Loading...", 0.6f);
         withList(m_request, 0, [this] {
             if (!s_tagBusy[0]) loadTags(0);
-            this->show();
+            this->nextRound();
         });
         return true;
     }
@@ -380,7 +380,7 @@ class GamesPopup : public geode::Popup {
     }
 
     // draws the next round of the current game
-    void show() {
+    void nextRound() {
         this->clear();
         auto levels = this->pool();
         if (levels.size() < 4) return say(m_head, "AREDL unavailable", 0.6f);
@@ -454,7 +454,7 @@ class GamesPopup : public geode::Popup {
         m_game = static_cast<CCNode*>(sender)->getTag();
         m_streak = m_score = m_round = 0;
         say(m_info, "", 0.6f);
-        if (s_lists[0].total > 0) this->show();
+        if (s_lists[0].total > 0) this->nextRound();
     }
 
     void onAnswer(CCObject* sender) {
@@ -499,7 +499,7 @@ class GamesPopup : public geode::Popup {
             m_streak = right ? m_streak + 1 : 0;
             say(m_info, right ? std::string("Right!") : "Wrong! It was " + m_correct, 0.6f);
         }
-        this->show();
+        this->nextRound();
     }
 
     void onAction(CCObject* sender) {
@@ -541,7 +541,7 @@ class GamesPopup : public geode::Popup {
                 say(m_info, fmt::format("{} was #{}: +{} points", m_picks[0].name, m_picks[0].position, points), 0.6f);
             }
         }
-        this->show();
+        this->nextRound();
     }
 
 public:
