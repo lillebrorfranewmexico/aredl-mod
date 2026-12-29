@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <map>
 #include <set>
+#include <random>
 
 using namespace geode::prelude;
 
@@ -180,6 +181,12 @@ namespace {
     }
 }
 
+static void openLevelById(int id) {
+    auto search = GJSearchObject::create(SearchType::Search, std::to_string(id));
+    auto scene = LevelBrowserLayer::scene(search);
+    CCDirector::get()->pushScene(CCTransitionFade::create(0.5f, scene));
+}
+
 class TagPopup : public geode::Popup {
     std::vector<std::string> m_ids;
     std::vector<CCLabelBMFont*> m_labels;
@@ -245,6 +252,302 @@ public:
     static TagPopup* create(int plat) {
         auto popup = new TagPopup;
         if (popup->setup(plat)) {
+            popup->autorelease();
+            return popup;
+        }
+        delete popup;
+        return nullptr;
+    }
+};
+
+class GamesPopup : public geode::Popup {
+    struct Slot {
+        CCMenuItemSpriteExtra* button;
+        CCLabelBMFont* label;
+        float width;
+    };
+
+    async::TaskHolder<web::WebResponse> m_request;
+    std::vector<Slot> m_slots; // 0-3 answers, 4-6 actions
+    CCLabelBMFont* m_head = nullptr;
+    CCLabelBMFont* m_sub = nullptr;
+    CCLabelBMFont* m_info = nullptr;
+    TextInput* m_input = nullptr;
+    std::vector<Level> m_picks;
+    std::string m_correct;
+    std::vector<std::string> m_options;
+    std::mt19937 m_rng{ std::random_device{}() };
+    int m_game = 0, m_streak = 0, m_score = 0, m_round = 0;
+
+    static void say(CCLabelBMFont* label, std::string const& text, float scale) {
+        label->setString(text.c_str());
+        label->limitLabelWidth(400.f, scale, 0.1f);
+    }
+
+    void slot(int i, std::string const& text) {
+        auto& s = m_slots[i];
+        s.button->setVisible(!text.empty());
+        s.label->setString(text.c_str());
+        s.label->limitLabelWidth(s.width - 10.f, 0.45f, 0.1f);
+    }
+
+    CCLabelBMFont* line(char const* font, float y) {
+        auto label = CCLabelBMFont::create("", font);
+        label->setPosition({ 220.f, y });
+        m_mainLayer->addChild(label);
+        return label;
+    }
+
+    std::vector<Level> pool() {
+        std::vector<Level> out;
+        for (auto const& l : s_lists[0].levels) {
+            if (!l.legacy && !l.twoPlayer) out.push_back(l);
+        }
+        std::shuffle(out.begin(), out.end(), m_rng);
+        return out;
+    }
+
+    int best(int value) {
+        auto key = fmt::format("best-{}", m_game);
+        int old = Mod::get()->getSavedValue<int>(key, 0);
+        if (value > old) Mod::get()->setSavedValue(key, value);
+        return std::max(value, old);
+    }
+
+    int typed() {
+        return std::atoi(std::string(m_input->getString()).c_str());
+    }
+
+    bool setup() {
+        if (!Popup::init(440.f, 300.f, "GJ_square02.png")) return false;
+        this->setTitle("AREDL Games");
+
+        auto menu = CCMenu::create();
+        menu->setPosition(CCPointZero);
+        m_mainLayer->addChild(menu);
+
+        char const* names[5] = { "Roulette", "Higher/Lower", "Guess Rank", "In Order", "Tag Quiz" };
+        float tabs[5] = { 48.f, 134.f, 228.f, 313.f, 390.f };
+        for (int i = 0; i < 5; i++) {
+            makeButton(menu, names[i], { tabs[i], 250.f }, this, menu_selector(GamesPopup::onTab), 0.42f)->setTag(i);
+        }
+
+        for (int i = 0; i < 7; i++) {
+            float width = i < 4 ? 180.f : 90.f;
+            auto sprite = ButtonSprite::create("", static_cast<int>(width), true, "bigFont.fnt",
+                i < 4 ? "GJ_button_02.png" : "GJ_button_01.png", 30.f, 0.6f);
+            auto label = CCLabelBMFont::create("", "bigFont.fnt");
+            auto content = sprite->getContentSize();
+            label->setPosition({ content.width / 2, content.height / 2 + 1.f });
+            sprite->addChild(label, 5);
+            auto button = CCMenuItemSpriteExtra::create(sprite, this,
+                i < 4 ? menu_selector(GamesPopup::onAnswer) : menu_selector(GamesPopup::onAction));
+            button->setTag(i);
+            button->setPosition(i < 4
+                ? CCPoint { i % 2 == 0 ? 115.f : 325.f, i < 2 ? 130.f : 92.f }
+                : CCPoint { 110.f + (i - 4) * 110.f, 25.f });
+            menu->addChild(button);
+            m_slots.push_back({ button, label, width });
+        }
+
+        m_head = line("goldFont.fnt", 215.f);
+        m_sub = line("bigFont.fnt", 190.f);
+        m_info = line("chatFont.fnt", 165.f);
+        m_input = TextInput::create(120.f, "Number");
+        m_input->setPosition({ 220.f, 58.f });
+        m_mainLayer->addChild(m_input);
+
+        for (int i = 0; i < 3; i++) {
+            dance(m_mainLayer, 2 * i + 1, { -28.f, 60.f + i * 80.f }, 0.8f, 0.3f + i * 0.08f);
+            dance(m_mainLayer, 10 - i, { 468.f, 60.f + i * 80.f }, 0.65f, 0.45f - i * 0.07f);
+        }
+
+        this->clear();
+        say(m_head, "Loading...", 0.6f);
+        withList(m_request, 0, [this] {
+            if (!s_tagBusy[0]) loadTags(0);
+            this->show();
+        });
+        return true;
+    }
+
+    void clear() {
+        for (int i = 0; i < 7; i++) this->slot(i, "");
+        m_input->setVisible(false);
+        m_input->setString("");
+        say(m_head, "", 0.6f);
+        say(m_sub, "", 0.4f);
+    }
+
+    // draws the next round of the current game
+    void show() {
+        this->clear();
+        auto levels = this->pool();
+        if (levels.size() < 4) return say(m_head, "AREDL unavailable", 0.6f);
+        int total = s_lists[0].total;
+
+        if (m_game == 0) {
+            auto mod = Mod::get();
+            int id = mod->getSavedValue<int>("roulette-id", 0);
+            for (auto const& l : levels) {
+                if (l.id != id) continue;
+                say(m_head, fmt::format("{}  (#{})", l.name, l.position), 0.7f);
+                say(m_sub, fmt::format("Get at least {}%   Skips: {}",
+                    mod->getSavedValue<int>("roulette-target", 1),
+                    mod->getSavedValue<int>("roulette-skips", 3)), 0.4f);
+                m_input->setVisible(true);
+                this->slot(0, "Give up");
+                this->slot(4, "Submit %");
+                this->slot(5, "Play");
+                this->slot(6, "Skip");
+                return;
+            }
+            say(m_head, "Demon Roulette", 0.7f);
+            say(m_sub, "Reach the target % on random extremes", 0.4f);
+            this->slot(4, "New run");
+        }
+        else if (m_game == 1 || m_game == 3) {
+            int count = m_game == 1 ? 2 : 4;
+            m_picks.assign(levels.begin(), levels.begin() + count);
+            say(m_head, m_game == 1 ? "Which one is harder?" : "Tap hardest to easiest", 0.7f);
+            say(m_sub, fmt::format("Streak {}   Best {}", m_streak, this->best(m_streak)), 0.4f);
+            for (int i = 0; i < count; i++) this->slot(i, m_picks[i].name);
+        }
+        else if (m_game == 2) {
+            if (m_round >= 5) {
+                say(m_head, fmt::format("Score: {} / 500", m_score), 0.8f);
+                say(m_sub, fmt::format("Best {}", this->best(m_score)), 0.4f);
+                this->slot(4, "Again");
+                return;
+            }
+            m_picks = { levels[0] };
+            say(m_head, levels[0].name, 0.8f);
+            say(m_sub, fmt::format("Rank 1-{}?   Round {}/5   Score {}", total, m_round + 1, m_score), 0.4f);
+            m_input->setVisible(true);
+            this->slot(4, "Guess");
+        }
+        else {
+            for (auto const& l : levels) {
+                std::vector<std::string> has, others;
+                for (auto const& [id, tag] : s_tags) {
+                    if (tag.plat != 0) continue;
+                    bool on = std::find(l.tags.begin(), l.tags.end(), id) != l.tags.end();
+                    (on ? has : others).push_back(tag.name);
+                }
+                if (has.empty() || others.size() < 3) continue;
+                std::shuffle(has.begin(), has.end(), m_rng);
+                std::shuffle(others.begin(), others.end(), m_rng);
+                m_correct = has[0];
+                m_options = { has[0], others[0], others[1], others[2] };
+                std::shuffle(m_options.begin(), m_options.end(), m_rng);
+                say(m_head, l.name, 0.8f);
+                say(m_sub, fmt::format("Which tag does it have?  Streak {}  Best {}", m_streak, this->best(m_streak)), 0.4f);
+                for (int i = 0; i < 4; i++) this->slot(i, m_options[i]);
+                return;
+            }
+            say(m_head, "Tags still loading", 0.6f);
+            this->slot(4, "Retry");
+        }
+    }
+
+    void onTab(CCObject* sender) {
+        m_game = static_cast<CCNode*>(sender)->getTag();
+        m_streak = m_score = m_round = 0;
+        say(m_info, "", 0.6f);
+        if (s_lists[0].total > 0) this->show();
+    }
+
+    void onAnswer(CCObject* sender) {
+        int i = static_cast<CCNode*>(sender)->getTag();
+        auto mod = Mod::get();
+        if (m_game == 0) {
+            mod->setSavedValue("roulette-id", 0);
+            say(m_info, fmt::format("Run over at {}%", mod->getSavedValue<int>("roulette-target", 1)), 0.6f);
+        }
+        else if (m_game == 1) {
+            auto const& a = m_picks[0];
+            auto const& b = m_picks[1];
+            bool right = m_picks[i].position == std::min(a.position, b.position);
+            m_streak = right ? m_streak + 1 : 0;
+            say(m_info, fmt::format("{}  {} #{}, {} #{}", right ? "Right!" : "Wrong!",
+                a.name, a.position, b.name, b.position), 0.6f);
+        }
+        else if (m_game == 3) {
+            bool right = true;
+            for (int j = 0; j < 4; j++) {
+                if (m_slots[j].button->isVisible() && m_picks[j].position < m_picks[i].position) right = false;
+            }
+            if (right) {
+                m_slots[i].button->setVisible(false);
+                say(m_info, fmt::format("{} is #{}", m_picks[i].name, m_picks[i].position), 0.6f);
+                for (int j = 0; j < 4; j++) {
+                    if (m_slots[j].button->isVisible()) return;
+                }
+                m_streak++;
+            }
+            else {
+                m_streak = 0;
+                auto sorted = m_picks;
+                std::sort(sorted.begin(), sorted.end(), [](Level const& x, Level const& y) { return x.position < y.position; });
+                std::string answer = "Wrong!";
+                for (auto const& l : sorted) answer += fmt::format("  #{} {}", l.position, l.name);
+                say(m_info, answer, 0.6f);
+            }
+        }
+        else if (m_game == 4) {
+            bool right = m_options[i] == m_correct;
+            m_streak = right ? m_streak + 1 : 0;
+            say(m_info, right ? std::string("Right!") : "Wrong! It was " + m_correct, 0.6f);
+        }
+        this->show();
+    }
+
+    void onAction(CCObject* sender) {
+        int i = static_cast<CCNode*>(sender)->getTag();
+        auto mod = Mod::get();
+        if (m_game == 0) {
+            int id = mod->getSavedValue<int>("roulette-id", 0);
+            int target = mod->getSavedValue<int>("roulette-target", 1);
+            int skips = mod->getSavedValue<int>("roulette-skips", 3);
+            auto levels = this->pool();
+            if (id == 0 || !m_input->isVisible()) {
+                mod->setSavedValue("roulette-id", levels[0].id);
+                mod->setSavedValue("roulette-target", 1);
+                mod->setSavedValue("roulette-skips", 3);
+                say(m_info, "", 0.6f);
+            }
+            else if (i == 5) return openLevelById(id);
+            else if (i == 6) {
+                if (skips <= 0) return say(m_info, "No skips left", 0.6f);
+                mod->setSavedValue("roulette-skips", skips - 1);
+                mod->setSavedValue("roulette-id", levels[0].id);
+            }
+            else {
+                int got = this->typed();
+                if (got < target || got > 100) return say(m_info, fmt::format("Type a % from {} to 100", target), 0.6f);
+                mod->setSavedValue("roulette-id", got == 100 ? 0 : levels[0].id);
+                mod->setSavedValue("roulette-target", got + 1);
+                say(m_info, got == 100 ? std::string("YOU WON THE ROULETTE!") : std::string("Nice! Next level"), 0.6f);
+            }
+        }
+        else if (m_game == 2) {
+            if (m_round >= 5) m_round = m_score = 0;
+            else {
+                int guess = this->typed();
+                if (guess <= 0) return say(m_info, "Type a rank first", 0.6f);
+                int points = std::max(0, 100 - std::abs(guess - m_picks[0].position) / 5);
+                m_score += points;
+                m_round++;
+                say(m_info, fmt::format("{} was #{}: +{} points", m_picks[0].name, m_picks[0].position, points), 0.6f);
+            }
+        }
+        this->show();
+    }
+
+public:
+    static GamesPopup* create() {
+        auto popup = new GamesPopup;
+        if (popup->setup()) {
             popup->autorelease();
             return popup;
         }
@@ -325,6 +628,7 @@ class ListPopup : public geode::Popup {
             dance(m_mainLayer, i + 1, { -28.f, y }, 0.8f, 0.3f + i * 0.05f);
             dance(m_mainLayer, i + 6, { 468.f, y }, 0.65f, 0.5f - i * 0.05f);
         }
+        makeButton(menu, "Games", { 390.f, 279.f }, this, menu_selector(ListPopup::onGames), 0.55f);
         this->schedule(schedule_selector(ListPopup::onTick), 0.3f);
 
         this->load();
@@ -450,6 +754,7 @@ class ListPopup : public geode::Popup {
         m_max = std::atoi(std::string(m_to->getString()).c_str());
         this->changed();
     }
+    void onGames(CCObject*) { GamesPopup::create()->show(); }
     void onTags(CCObject*) { TagPopup::create(m_plat)->show(); }
     void onSort(CCObject*) { m_sort = (m_sort + 1) % 3; this->changed(); }
     void onTick(float) {
