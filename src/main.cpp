@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <map>
 #include <set>
+#include <cmath>
 #include <random>
 
 using namespace geode::prelude;
@@ -155,6 +156,41 @@ namespace {
         parent->addChild(sprite, 5);
     }
 
+    int coins() { return Mod::get()->getSavedValue<int>("coins", 500); }
+    void addCoins(int amount) { Mod::get()->setSavedValue("coins", coins() + amount); }
+
+    constexpr int RANGES[6] = { 25, 50, 100, 200, 500, 0 };
+    int rangeIndex() { return Mod::get()->getSavedValue<int>("range", 2) % 6; }
+
+    // dark panel, christmas lights and falling snow
+    void decorate(CCNode* layer) {
+        auto panel = CCLayerColor::create(ccc4(8, 45, 25, 240), 428.f, 288.f);
+        panel->setPosition({ 6.f, 6.f });
+        layer->addChild(panel);
+        ccColor3B colors[4] = { { 235, 60, 60 }, { 250, 220, 70 }, { 60, 230, 110 }, { 100, 210, 255 } };
+        for (int i = 0; i < 16; i++) {
+            auto light = CCLabelBMFont::create(".", "bigFont.fnt");
+            light->setPosition({ 25.f + i * 26.f, 297.f });
+            light->setScale(1.3f);
+            light->setColor(colors[i % 4]);
+            light->runAction(CCRepeatForever::create(CCSequence::create(
+                CCFadeTo::create(0.4f + (i % 3) * 0.2f, 90), CCFadeTo::create(0.4f, 255), nullptr)));
+            layer->addChild(light, 6);
+        }
+        for (int i = 0; i < 22; i++) {
+            auto flake = CCLabelBMFont::create(".", "chatFont.fnt");
+            float y = 20.f + (i * 67) % 270;
+            flake->setPosition({ 15.f + (i * 97) % 410, y });
+            flake->setScale(1.f + (i % 3) * 0.4f);
+            flake->setOpacity(150);
+            float speed = 25.f + (i % 4) * 8.f;
+            flake->runAction(CCRepeatForever::create(CCSequence::create(
+                CCMoveBy::create(y / speed, { 0.f, -y }), CCMoveBy::create(0.f, { 0.f, 290.f }),
+                CCMoveBy::create((290.f - y) / speed, { 0.f, y - 290.f }), nullptr)));
+            layer->addChild(flake, 6);
+        }
+    }
+
     int bestPercent(int id) {
         auto level = GameLevelManager::sharedState()->getSavedLevel(id);
         return level ? level->m_normalPercent.value() : 0;
@@ -198,7 +234,7 @@ class TagPopup : public geode::Popup {
     }
 
     bool setup(int plat) {
-        if (!Popup::init(440.f, 300.f, "GJ_square02.png")) return false;
+        if (!Popup::init(440.f, 300.f, "GJ_square05.png")) return false;
         this->setTitle(s_tagBusy[plat] ? "Tags (still loading, reopen)" : "Green = has, Red = hide");
 
         std::map<std::string, std::vector<std::string>> groups;
@@ -260,6 +296,162 @@ public:
     }
 };
 
+class GachaPopup : public geode::Popup {
+    async::TaskHolder<web::WebResponse> m_request;
+    CCNode* m_stage = nullptr;
+    CCLabelBMFont* m_wallet = nullptr;
+    std::mt19937 m_rng{ std::random_device{}() };
+    Level m_last{};
+    bool m_busy = false;
+
+    static int rarity(int position) {
+        return position <= 25 ? 4 : position <= 100 ? 3 : position <= 300 ? 2 : position <= 700 ? 1 : 0;
+    }
+    static constexpr char const* NAMES[5] = { "COMMON", "RARE", "EPIC", "LEGENDARY", "MYTHIC" };
+
+    bool owns(int id) {
+        auto owned = Mod::get()->getSavedValue<std::string>("owned", std::string(","));
+        return owned.find(fmt::format(",{},", id)) != std::string::npos;
+    }
+
+    void wallet() {
+        m_wallet->setString(fmt::format("Coins: {}   (win games to earn more)", coins()).c_str());
+        m_wallet->limitLabelWidth(380.f, 0.6f, 0.1f);
+    }
+
+    bool setup() {
+        if (!Popup::init(440.f, 300.f, "GJ_square05.png")) return false;
+        decorate(m_mainLayer);
+        m_buttonMenu->setZOrder(20);
+        this->setTitle("Demon Gacha");
+
+        m_wallet = CCLabelBMFont::create("", "goldFont.fnt");
+        m_wallet->setPosition({ 220.f, 245.f });
+        m_mainLayer->addChild(m_wallet);
+        this->wallet();
+
+        m_stage = CCNode::create();
+        m_stage->setPosition({ 220.f, 140.f });
+        m_mainLayer->addChild(m_stage, 3);
+        dance(m_stage, 10, { 0.f, 0.f }, 2.f, 0.5f);
+
+        auto menu = CCMenu::create();
+        menu->setPosition(CCPointZero);
+        m_mainLayer->addChild(menu, 8);
+        makeButton(menu, "Pull (100)", { 100.f, 30.f }, this, menu_selector(GachaPopup::onPull), 0.8f);
+        makeButton(menu, "Play", { 225.f, 30.f }, this, menu_selector(GachaPopup::onPlay));
+        makeButton(menu, "Collection", { 340.f, 30.f }, this, menu_selector(GachaPopup::onCollection));
+
+        withList(m_request, 0, [] {});
+        return true;
+    }
+
+    void onPull(CCObject*) {
+        if (m_busy || s_lists[0].total == 0) return;
+        if (coins() < 100) {
+            FLAlertLayer::create("Gacha", "Not enough coins. Win games to earn more!", "OK")->show();
+            return;
+        }
+        int roll = static_cast<int>(m_rng() % 100);
+        int want = roll < 1 ? 4 : roll < 6 ? 3 : roll < 20 ? 2 : roll < 50 ? 1 : 0;
+        std::vector<Level> options;
+        for (auto const& l : s_lists[0].levels) {
+            if (!l.legacy && !l.twoPlayer && rarity(l.position) == want) options.push_back(l);
+        }
+        if (options.empty()) return;
+        m_last = options[m_rng() % options.size()];
+        addCoins(-100);
+        this->wallet();
+        m_busy = true;
+
+        m_stage->removeAllChildren();
+        if (auto box = CCSprite::createWithSpriteFrameName("difficulty_10_btn_001.png")) {
+            box->setScale(1.5f);
+            box->runAction(CCScaleTo::create(1.2f, 3.f));
+            box->runAction(CCRepeat::create(CCSequence::create(
+                CCRotateTo::create(0.07f, 25.f), CCRotateTo::create(0.07f, -25.f), nullptr), 9));
+            m_stage->addChild(box);
+        }
+        m_stage->runAction(CCSequence::create(
+            CCDelayTime::create(1.3f), CCCallFunc::create(this, callfunc_selector(GachaPopup::reveal)), nullptr));
+    }
+
+    void reveal() {
+        m_busy = false;
+        m_stage->removeAllChildren();
+        int tier = rarity(m_last.position);
+        ccColor4B colors[5] = { ccc4(110, 120, 130, 255), ccc4(30, 110, 220, 255),
+            ccc4(140, 50, 200, 255), ccc4(235, 150, 20, 255), ccc4(220, 30, 60, 255) };
+
+        auto card = CCNode::create();
+        auto back = CCLayerColor::create(colors[tier], 260.f, 120.f);
+        back->setPosition({ -130.f, -60.f });
+        card->addChild(back);
+
+        bool duplicate = this->owns(m_last.id);
+        if (duplicate) addCoins(30);
+        else {
+            auto owned = Mod::get()->getSavedValue<std::string>("owned", std::string(","));
+            Mod::get()->setSavedValue("owned", owned + fmt::format("{},", m_last.id));
+        }
+        this->wallet();
+
+        std::string lines[4] = { NAMES[tier], m_last.name, fmt::format("AREDL #{}", m_last.position),
+            duplicate ? "Duplicate: +30 coins" : "NEW!" };
+        for (int i = 0; i < 4; i++) {
+            auto label = CCLabelBMFont::create(lines[i].c_str(), i == 1 ? "bigFont.fnt" : "goldFont.fnt");
+            label->setPosition({ 0.f, 40.f - i * 27.f });
+            label->limitLabelWidth(240.f, i == 1 ? 0.9f : 0.65f, 0.1f);
+            card->addChild(label);
+        }
+        card->setScale(0.1f);
+        card->runAction(CCEaseElasticOut::create(CCScaleTo::create(0.9f, 1.f), 0.4f));
+        m_stage->addChild(card, 2);
+
+        for (int i = 0; i < 8 + tier * 6; i++) {
+            auto star = CCSprite::createWithSpriteFrameName("GJ_bigStar_001.png");
+            if (!star) break;
+            float angle = i * 6.283f / (8 + tier * 6);
+            star->setScale(0.3f);
+            star->runAction(CCMoveBy::create(0.8f, { std::cos(angle) * 190.f, std::sin(angle) * 110.f }));
+            star->runAction(CCFadeOut::create(1.1f));
+            m_stage->addChild(star, 3);
+        }
+        auto flash = CCLayerColor::create(ccc4(255, 255, 255, 220), 428.f, 188.f);
+        flash->setPosition({ -214.f, -94.f });
+        flash->runAction(CCFadeOut::create(0.45f));
+        m_stage->addChild(flash, 4);
+    }
+
+    void onPlay(CCObject*) {
+        if (!m_busy && m_last.id > 0) openLevelById(m_last.id);
+    }
+
+    void onCollection(CCObject*) {
+        int counts[5] = {};
+        std::string hardest;
+        for (auto const& l : s_lists[0].levels) { // hardest first
+            if (l.twoPlayer || !this->owns(l.id)) continue;
+            counts[rarity(l.position)]++;
+            if (hardest.empty()) hardest = fmt::format("{} (#{})", l.name, l.position);
+        }
+        auto text = fmt::format("<cr>Mythic: {}</c>\n<co>Legendary: {}</c>\n<cp>Epic: {}</c>\n<cb>Rare: {}</c>\nCommon: {}\nBest pull: <cy>{}</c>",
+            counts[4], counts[3], counts[2], counts[1], counts[0], hardest.empty() ? std::string("none yet") : hardest);
+        FLAlertLayer::create("Collection", text, "OK")->show();
+    }
+
+public:
+    static GachaPopup* create() {
+        auto popup = new GachaPopup;
+        if (popup->setup()) {
+            popup->autorelease();
+            return popup;
+        }
+        delete popup;
+        return nullptr;
+    }
+};
+
 class GamesPopup : public geode::Popup {
     struct Slot {
         CCMenuItemSpriteExtra* button;
@@ -301,7 +493,8 @@ class GamesPopup : public geode::Popup {
     std::vector<Level> pool() {
         std::vector<Level> out;
         for (auto const& l : s_lists[0].levels) {
-            if (!l.legacy && !l.twoPlayer) out.push_back(l);
+            int limit = RANGES[rangeIndex()];
+            if (!l.legacy && !l.twoPlayer && (!limit || l.position <= limit)) out.push_back(l);
         }
         std::shuffle(out.begin(), out.end(), m_rng);
         return out;
@@ -319,7 +512,9 @@ class GamesPopup : public geode::Popup {
     }
 
     bool setup() {
-        if (!Popup::init(440.f, 300.f, "GJ_square02.png")) return false;
+        if (!Popup::init(440.f, 300.f, "GJ_square05.png")) return false;
+        decorate(m_mainLayer);
+        m_buttonMenu->setZOrder(20);
         this->setTitle("AREDL Games");
 
         auto menu = CCMenu::create();
@@ -350,6 +545,21 @@ class GamesPopup : public geode::Popup {
             m_slots.push_back({ button, label, width });
         }
 
+        makeButton(menu, "Gacha", { 80.f, 278.f }, this, menu_selector(GamesPopup::onGacha), 0.55f);
+        {
+            auto sprite = ButtonSprite::create("", 100, true, "bigFont.fnt", "GJ_button_04.png", 30.f, 0.6f);
+            auto label = CCLabelBMFont::create("", "bigFont.fnt");
+            auto content = sprite->getContentSize();
+            label->setPosition({ content.width / 2, content.height / 2 + 1.f });
+            sprite->addChild(label, 5);
+            sprite->setScale(0.8f);
+            auto button = CCMenuItemSpriteExtra::create(sprite, this, menu_selector(GamesPopup::onRange));
+            button->setPosition({ 370.f, 278.f });
+            menu->addChild(button);
+            m_slots.push_back({ button, label, 100.f });
+        }
+        this->rangeText();
+
         m_head = line("goldFont.fnt", 215.f);
         m_sub = line("bigFont.fnt", 190.f);
         m_info = line("chatFont.fnt", 165.f);
@@ -371,6 +581,18 @@ class GamesPopup : public geode::Popup {
         return true;
     }
 
+    void rangeText() {
+        int limit = RANGES[rangeIndex()];
+        this->slot(7, limit ? fmt::format("Top {}", limit) : std::string("All levels"));
+    }
+    void onRange(CCObject*) {
+        Mod::get()->setSavedValue("range", (rangeIndex() + 1) % 6);
+        this->rangeText();
+        m_streak = m_score = m_round = 0;
+        if (s_lists[0].total > 0) this->nextRound();
+    }
+    void onGacha(CCObject*) { GachaPopup::create()->show(); }
+
     void clear() {
         for (int i = 0; i < 7; i++) this->slot(i, "");
         m_input->setVisible(false);
@@ -384,13 +606,13 @@ class GamesPopup : public geode::Popup {
         this->clear();
         auto levels = this->pool();
         if (levels.size() < 4) return say(m_head, "AREDL unavailable", 0.6f);
-        int total = s_lists[0].total;
+        int total = RANGES[rangeIndex()] ? RANGES[rangeIndex()] : s_lists[0].total;
 
         if (m_game == 0) {
             auto mod = Mod::get();
             int id = mod->getSavedValue<int>("roulette-id", 0);
-            for (auto const& l : levels) {
-                if (l.id != id) continue;
+            for (auto const& l : s_lists[0].levels) {
+                if (l.id != id || l.twoPlayer) continue;
                 say(m_head, fmt::format("{}  (#{})", l.name, l.position), 0.7f);
                 say(m_sub, fmt::format("Get at least {}%   Skips: {}",
                     mod->getSavedValue<int>("roulette-target", 1),
@@ -469,6 +691,7 @@ class GamesPopup : public geode::Popup {
             auto const& b = m_picks[1];
             bool right = m_picks[i].position == std::min(a.position, b.position);
             m_streak = right ? m_streak + 1 : 0;
+            if (right) addCoins(25);
             say(m_info, fmt::format("{}  {} #{}, {} #{}", right ? "Right!" : "Wrong!",
                 a.name, a.position, b.name, b.position), 0.6f);
         }
@@ -484,6 +707,7 @@ class GamesPopup : public geode::Popup {
                     if (m_slots[j].button->isVisible()) return;
                 }
                 m_streak++;
+                addCoins(50);
             }
             else {
                 m_streak = 0;
@@ -497,6 +721,7 @@ class GamesPopup : public geode::Popup {
         else if (m_game == 4) {
             bool right = m_options[i] == m_correct;
             m_streak = right ? m_streak + 1 : 0;
+            if (right) addCoins(25);
             say(m_info, right ? std::string("Right!") : "Wrong! It was " + m_correct, 0.6f);
         }
         this->nextRound();
@@ -527,6 +752,7 @@ class GamesPopup : public geode::Popup {
                 if (got < target || got > 100) return say(m_info, fmt::format("Type a % from {} to 100", target), 0.6f);
                 mod->setSavedValue("roulette-id", got == 100 ? 0 : levels[0].id);
                 mod->setSavedValue("roulette-target", got + 1);
+                addCoins(50);
                 say(m_info, got == 100 ? std::string("YOU WON THE ROULETTE!") : std::string("Nice! Next level"), 0.6f);
             }
         }
@@ -537,6 +763,7 @@ class GamesPopup : public geode::Popup {
                 if (guess <= 0) return say(m_info, "Type a rank first", 0.6f);
                 int points = std::max(0, 100 - std::abs(guess - m_picks[0].position) / 5);
                 m_score += points;
+                addCoins(points / 4);
                 m_round++;
                 say(m_info, fmt::format("{} was #{}: +{} points", m_picks[0].name, m_picks[0].position, points), 0.6f);
             }
@@ -593,7 +820,9 @@ class ListPopup : public geode::Popup {
     }
 
     bool setup() {
-        if (!Popup::init(440.f, 300.f, "GJ_square02.png")) return false;
+        if (!Popup::init(440.f, 300.f, "GJ_square05.png")) return false;
+        decorate(m_mainLayer);
+        m_buttonMenu->setZOrder(20);
         this->setTitle("AREDL List");
 
         m_search = input(150.f, "Name", 75.f);
