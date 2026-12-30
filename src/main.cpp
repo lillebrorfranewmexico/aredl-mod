@@ -168,7 +168,7 @@ namespace {
         panel->setPosition({ 6.f, 6.f });
         layer->addChild(panel);
         ccColor3B colors[4] = { { 235, 60, 60 }, { 250, 220, 70 }, { 60, 230, 110 }, { 100, 210, 255 } };
-        for (int i = 0; i < 16; i++) {
+        for (int i = 4; i < 12; i++) {
             auto light = CCLabelBMFont::create(".", "bigFont.fnt");
             light->setPosition({ 25.f + i * 26.f, 297.f });
             light->setScale(1.3f);
@@ -783,6 +783,247 @@ public:
     }
 };
 
+class ListsPopup : public geode::Popup {
+    struct Row {
+        std::string name, tag;
+        int rank, id;
+    };
+
+    async::TaskHolder<web::WebResponse> m_request;
+    std::vector<Row> m_items;
+    CCNode* m_rows = nullptr;
+    CCMenu* m_rowMenu = nullptr;
+    CCLabelBMFont* m_name = nullptr;
+    CCLabelBMFont* m_status = nullptr;
+    CCLabelBMFont* m_debug = nullptr;
+    int m_source = 0, m_page = 0, m_netPage = 0, m_lo = 0, m_hi = 0, m_generation = 0;
+
+    static constexpr char const* TITLES[6] = { "Easy Demons (GDDL tiers 1-5)", "Medium Demons (GDDL tiers 6-10)",
+        "Hard Demons (GDDL tiers 11-15)", "Insane Demons (GDDL tiers 16-20)", "Impossible Levels List", "Challenge List (top 100)" };
+
+    static void say(CCLabelBMFont* label, std::string const& text, float scale) {
+        label->setString(text.c_str());
+        label->limitLabelWidth(400.f, scale, 0.1f);
+    }
+
+    static double number(matjson::Value const& v, std::initializer_list<char const*> keys) {
+        for (auto key : keys) {
+            auto result = v[key].asDouble();
+            if (result) return result.unwrap();
+        }
+        return 0;
+    }
+
+    void parse(matjson::Value const& json) {
+        matjson::Value const* array = &json;
+        if (!json.isArray()) array = json["levels"].isArray() ? &json["levels"] : &json["data"];
+        if (!array->isArray()) return;
+        int index = 0;
+        for (auto const& item : *array) {
+            index++;
+            Row row;
+            row.name = item["name"].asString().unwrapOr(item["Meta"]["Name"].asString().unwrapOr(""));
+            if (row.name.empty()) continue;
+            row.rank = static_cast<int>(number(item, { "position", "rank" }));
+            if (m_source < 4) {
+                row.id = static_cast<int>(number(item, { "ID", "id" }));
+                row.rank = m_netPage * 25 + index;
+                double tier = number(item, { "Rating", "rating" });
+                int rounded = static_cast<int>(tier + 0.5);
+                if (rounded < m_source * 5 + 1 || rounded > m_source * 5 + 5) continue;
+                row.tag = fmt::format("Tier {:.0f}  {}", tier, item["Meta"]["Difficulty"].asString().unwrapOr(""));
+            }
+            else {
+                row.id = static_cast<int>(number(item, { "level_id", "gdId", "gdID", "levelId", "levelID" }));
+                if (row.rank <= 0) row.rank = index;
+            }
+            m_items.push_back(row);
+        }
+        std::sort(m_items.begin(), m_items.end(), [](Row const& a, Row const& b) { return a.rank < b.rank; });
+    }
+
+    static std::string ladder(int page) {
+        return fmt::format("https://gdladder.com/api/levels?excludeUnrated=true&sort=rating&sortDirection=asc&limit=25&page={}", page);
+    }
+
+    void fail(web::WebResponse const& res) {
+        auto body = res.string().unwrapOr("").substr(0, 140);
+        std::replace(body.begin(), body.end(), '\n', ' ');
+        say(m_status, "Nothing loaded", 0.5f);
+        say(m_debug, fmt::format("Screenshot this: {} {}", res.code(), body), 0.6f);
+    }
+
+    // binary search for the first ladder page of the chosen difficulty
+    void seek() {
+        if (m_lo >= m_hi) {
+            m_netPage = std::max(0, m_lo - 1);
+            return this->load(false, true);
+        }
+        int mid = (m_lo + m_hi) / 2;
+        say(m_status, "Finding levels...", 0.5f);
+        auto req = web::WebRequest();
+        req.timeout(asp::Duration::fromSecs(30));
+        m_request.spawn(req.get(ladder(mid)), [this, mid](web::WebResponse res) {
+            if (!res.ok()) return this->fail(res);
+            auto result = res.json();
+            if (!result) return this->fail(res);
+            auto const json = result.unwrap();
+            matjson::Value const& array = json.isArray() ? json : json["levels"].isArray() ? json["levels"] : json["data"];
+            if (!array.isArray()) return this->fail(res);
+            double first = -1;
+            for (auto const& item : array) {
+                first = number(item, { "Rating", "rating" });
+                break;
+            }
+            if (first == 0) return this->fail(res);
+            if (first < 0 || first >= m_source * 5 + 0.5) m_hi = mid;
+            else m_lo = mid + 1;
+            auto self = Ref<ListsPopup>(this);
+            int generation = m_generation;
+            Loader::get()->queueInMainThread([self, generation] {
+                if (generation == self->m_generation) self->seek();
+            });
+        });
+    }
+
+    void pick(int source) {
+        m_generation++;
+        m_source = source;
+        m_netPage = 0;
+        if (source >= 4) return this->load();
+        m_items.clear();
+        this->refresh();
+        m_lo = 0;
+        m_hi = 800;
+        this->seek();
+    }
+
+    void load(bool toEnd = false, bool skipEmpty = false) {
+        m_items.clear();
+        m_page = 0;
+        this->refresh();
+        say(m_status, "Loading...", 0.5f);
+        std::string url = m_source < 4 ? ladder(m_netPage)
+            : m_source == 4 ? std::string("https://impossiblelevels.com/api/Levels/details")
+            : std::string("https://challengelist.gd/api/v2/demons/listed/?limit=100");
+        auto req = web::WebRequest();
+        req.timeout(asp::Duration::fromSecs(30));
+        m_request.spawn(req.get(url), [this, toEnd, skipEmpty](web::WebResponse res) {
+            if (res.ok()) {
+                if (auto json = res.json()) this->parse(json.unwrap());
+            }
+            if (skipEmpty && m_items.empty() && res.ok()) {
+                m_netPage++;
+                auto self = Ref<ListsPopup>(this);
+                int generation = m_generation;
+                Loader::get()->queueInMainThread([self, generation] {
+                    if (generation == self->m_generation) self->load();
+                });
+                return;
+            }
+            if (toEnd && !m_items.empty()) m_page = (static_cast<int>(m_items.size()) - 1) / 5;
+            this->refresh();
+            if (m_items.empty()) this->fail(res);
+        });
+    }
+
+    void refresh() {
+        m_rows->removeAllChildren();
+        m_rowMenu->removeAllChildren();
+        say(m_debug, "", 0.6f);
+        say(m_name, TITLES[m_source], 0.6f);
+        int count = static_cast<int>(m_items.size());
+        for (int i = 0; i < 5 && m_page * 5 + i < count; i++) {
+            auto const& row = m_items[m_page * 5 + i];
+            float y = 190.f - i * 32.f;
+            ccColor4B colors[6] = { ccc4(150, 60, 170, 225), ccc4(190, 40, 130, 225), ccc4(200, 40, 70, 225),
+                ccc4(160, 20, 30, 225), ccc4(60, 40, 110, 225), ccc4(200, 90, 20, 225) };
+            auto card = CCLayerColor::create(colors[m_source], 420.f, 30.f);
+            card->setPosition({ 10.f, y - 15.f });
+            m_rows->addChild(card);
+            dance(m_rows, m_source < 4 ? 7 + m_source : 10, { 28.f, y - 3.f }, 0.42f, 0.3f + i * 0.04f);
+            auto text = fmt::format("#{}  {}  {}", row.rank, row.name, row.tag);
+            auto label = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
+            label->setAnchorPoint({ 0.f, 0.5f });
+            label->setPosition({ 48.f, y });
+            label->limitLabelWidth(310.f, 0.45f, 0.1f);
+            m_rows->addChild(label);
+            if (row.id > 0) {
+                makeButton(m_rowMenu, "Play", { 400.f, y }, this, menu_selector(ListsPopup::onPlay), 0.45f)->setTag(row.id);
+            }
+        }
+        say(m_status, count ? fmt::format("Page {}", (m_source < 4 ? m_netPage * 5 : 0) + m_page + 1) : std::string("Nothing loaded"), 0.5f);
+    }
+
+    void move(int pages) {
+        int last = std::max(0, (static_cast<int>(m_items.size()) - 1) / 5);
+        int next = m_page + pages;
+        if (m_source < 4 && (next < 0 || next > last)) {
+            int jump = std::abs(pages) > 1 ? 5 : 1;
+            if (pages < 0 && m_netPage == 0) return;
+            m_netPage = std::max(0, m_netPage + (pages > 0 ? jump : -jump));
+            return this->load(pages == -1);
+        }
+        m_page = std::clamp(next, 0, last);
+        this->refresh();
+    }
+
+    bool setup() {
+        if (!Popup::init(440.f, 300.f, "GJ_square05.png")) return false;
+        decorate(m_mainLayer);
+        m_buttonMenu->setZOrder(20);
+        this->setTitle("More Lists");
+
+        auto menu = CCMenu::create();
+        menu->setPosition(CCPointZero);
+        m_mainLayer->addChild(menu);
+        char const* tabs[6] = { "Easy", "Medium", "Hard", "Insane", "ILL", "Challenge" };
+        float spots[6] = { 45.f, 112.f, 182.f, 248.f, 307.f, 380.f };
+        for (int i = 0; i < 6; i++) {
+            makeButton(menu, tabs[i], { spots[i], 245.f }, this, menu_selector(ListsPopup::onSwitch), 0.5f)->setTag(i);
+        }
+        makeButton(menu, "<<", { 40.f, 22.f }, this, menu_selector(ListsPopup::onBack));
+        makeButton(menu, "<", { 100.f, 22.f }, this, menu_selector(ListsPopup::onPrev));
+        makeButton(menu, ">", { 340.f, 22.f }, this, menu_selector(ListsPopup::onNext));
+        makeButton(menu, ">>", { 400.f, 22.f }, this, menu_selector(ListsPopup::onForward));
+
+        auto label = [this](char const* font, float y) {
+            auto l = CCLabelBMFont::create("", font);
+            l->setPosition({ 220.f, y });
+            m_mainLayer->addChild(l, 7);
+            return l;
+        };
+        m_name = label("goldFont.fnt", 218.f);
+        m_status = label("goldFont.fnt", 22.f);
+        m_debug = label("chatFont.fnt", 130.f);
+        m_rows = CCNode::create();
+        m_mainLayer->addChild(m_rows);
+        m_rowMenu = CCMenu::create();
+        m_rowMenu->setPosition(CCPointZero);
+        m_mainLayer->addChild(m_rowMenu);
+        this->pick(0);
+        return true;
+    }
+
+    void onSwitch(CCObject* sender) { this->pick(static_cast<CCNode*>(sender)->getTag()); }
+    void onPrev(CCObject*) { this->move(-1); }
+    void onNext(CCObject*) { this->move(1); }
+    void onBack(CCObject*) { this->move(-10); }
+    void onForward(CCObject*) { this->move(10); }
+    void onPlay(CCObject* sender) { openLevelById(static_cast<CCNode*>(sender)->getTag()); }
+
+public:
+    static ListsPopup* create() {
+        auto popup = new ListsPopup;
+        if (popup->setup()) {
+            popup->autorelease();
+            return popup;
+        }
+        delete popup;
+        return nullptr;
+    }
+};
+
 class ListPopup : public geode::Popup {
     static constexpr int PER_PAGE = 5;
 
@@ -823,7 +1064,7 @@ class ListPopup : public geode::Popup {
         if (!Popup::init(440.f, 300.f, "GJ_square05.png")) return false;
         decorate(m_mainLayer);
         m_buttonMenu->setZOrder(20);
-        this->setTitle("AREDL List");
+        this->setTitle("AREDL List v1.8");
 
         m_search = input(150.f, "Name", 75.f);
         m_from = input(75.f, "Rank", 183.f);
@@ -857,6 +1098,7 @@ class ListPopup : public geode::Popup {
             dance(m_mainLayer, i + 1, { -28.f, y }, 0.8f, 0.3f + i * 0.05f);
             dance(m_mainLayer, i + 6, { 468.f, y }, 0.65f, 0.5f - i * 0.05f);
         }
+        makeButton(menu, "LISTS", { 75.f, 279.f }, this, menu_selector(ListPopup::onLists), 0.65f);
         makeButton(menu, "Games", { 390.f, 279.f }, this, menu_selector(ListPopup::onGames), 0.55f);
         this->schedule(schedule_selector(ListPopup::onTick), 0.3f);
 
@@ -983,6 +1225,7 @@ class ListPopup : public geode::Popup {
         m_max = std::atoi(std::string(m_to->getString()).c_str());
         this->changed();
     }
+    void onLists(CCObject*) { ListsPopup::create()->show(); }
     void onGames(CCObject*) { GamesPopup::create()->show(); }
     void onTags(CCObject*) { TagPopup::create(m_plat)->show(); }
     void onSort(CCObject*) { m_sort = (m_sort + 1) % 3; this->changed(); }
