@@ -170,7 +170,7 @@ namespace {
         ccColor3B colors[4] = { { 235, 60, 60 }, { 250, 220, 70 }, { 60, 230, 110 }, { 100, 210, 255 } };
         for (int i = 0; i < 16; i++) {
             auto light = CCLabelBMFont::create(".", "bigFont.fnt");
-            light->setPosition({ 25.f + i * 26.f, 6.f });
+            light->setPosition({ 25.f + i * 26.f, 24.f });
             light->setScale(1.3f);
             light->setColor(colors[i % 4]);
             light->runAction(CCRepeatForever::create(CCSequence::create(
@@ -799,6 +799,38 @@ class ListsPopup : public geode::Popup {
     int m_source = 0, m_page = 0, m_netPage = 0, m_lo = 0, m_hi = 0, m_generation = 0;
 
     static inline std::map<std::string, matjson::Value> s_pages;
+    static inline std::map<std::string, int> s_ids;
+    async::TaskHolder<web::WebResponse> m_idRequest;
+
+    void fetchId() {
+        int count = static_cast<int>(m_items.size());
+        for (int i = m_page * 5; i < m_page * 5 + 5 && i < count; i++) {
+            auto name = m_items[i].name;
+            if (m_items[i].id > 0 || s_ids.count(name)) continue;
+            std::string file;
+            for (unsigned char c : name) {
+                if (std::isalnum(c) || c == '-' || c == '_' || c == '.') file += static_cast<char>(c);
+                else file += fmt::format("%{:02X}", static_cast<int>(c));
+            }
+            auto req = web::WebRequest();
+            req.timeout(asp::Duration::fromSecs(20));
+            auto url = "https://thespamchallengelist.pages.dev/data/" + file + ".json";
+            m_idRequest.spawn(req.get(url), [this, name](web::WebResponse res) {
+                int id = 0;
+                if (res.ok()) {
+                    if (auto result = res.json()) {
+                        auto json = result.unwrap();
+                        id = static_cast<int>(number(json, { "id" }));
+                        if (id == 0) id = std::atoi(json["id"].asString().unwrapOr("0").c_str());
+                    }
+                }
+                s_ids[name] = id;
+                auto self = Ref<ListsPopup>(this);
+                Loader::get()->queueInMainThread([self] { self->refresh(); });
+            });
+            return;
+        }
+    }
 
     static constexpr char const* TITLES[7] = { "Easy Demons (GDDL tiers 1-5)", "Medium Demons (GDDL tiers 6-10)",
         "Hard Demons (GDDL tiers 11-15)", "Insane Demons (GDDL tiers 16-20)", "Impossible Levels List", "Challenge List (top 100)", "Spam Challenge List" };
@@ -833,7 +865,7 @@ class ListsPopup : public geode::Popup {
             }
             row.name = item["name"].asString().unwrapOr(item["Meta"]["Name"].asString().unwrapOr(""));
             if (row.name.empty()) continue;
-            row.rank = static_cast<int>(number(item, { "position", "rank" }));
+            row.rank = static_cast<int>(number(item, { "position", "rank", "placement" }));
             if (m_source < 4) {
                 row.id = static_cast<int>(number(item, { "ID", "id" }));
                 row.rank = m_netPage * 25 + index;
@@ -843,7 +875,7 @@ class ListsPopup : public geode::Popup {
                 row.tag = fmt::format("Tier {:.0f}  {}", tier, item["Meta"]["Difficulty"].asString().unwrapOr(""));
             }
             else {
-                row.id = static_cast<int>(number(item, { "level_id", "gdId", "gdID", "levelId", "levelID" }));
+                row.id = static_cast<int>(number(item, { "level_id", "gdId", "gdID", "gd_id", "levelId", "levelID", "ingame_id" }));
                 if (row.rank <= 0) row.rank = index;
             }
             m_items.push_back(row);
@@ -857,7 +889,7 @@ class ListsPopup : public geode::Popup {
     }
 
     void fail(web::WebResponse const& res) {
-        auto body = res.string().unwrapOr("").substr(0, 140);
+        auto body = res.string().unwrapOr("").substr(0, 220);
         std::replace(body.begin(), body.end(), '\n', ' ');
         say(m_status, "Nothing loaded", 0.5f);
         if (res.code() == 429) return say(m_debug, "The site says slow down. Wait a minute, then tap the tab again.", 0.6f);
@@ -877,7 +909,7 @@ class ListsPopup : public geode::Popup {
         this->refresh();
         say(m_status, "Loading...", 0.5f);
         std::string url = m_source < 4 ? ladder(m_source, m_netPage)
-            : m_source == 4 ? std::string("https://impossiblelevels.com/api/Levels/details")
+            : m_source == 4 ? std::string("https://api.impossiblelevels.com/api/Levels/details")
             : m_source == 5 ? std::string("https://challengelist.gd/api/v2/demons/listed/?limit=100")
             : std::string("https://thespamchallengelist.pages.dev/data/_list.json");
         // reuse pages already downloaded, so the sites aren't asked twice
@@ -921,7 +953,8 @@ class ListsPopup : public geode::Popup {
         say(m_name, TITLES[m_source], 0.6f);
         int count = static_cast<int>(m_items.size());
         for (int i = 0; i < 5 && m_page * 5 + i < count; i++) {
-            auto const& row = m_items[m_page * 5 + i];
+            auto& row = m_items[m_page * 5 + i];
+            if (row.id == 0 && s_ids.count(row.name)) row.id = s_ids[row.name];
             float y = 190.f - i * 32.f;
             ccColor4B colors[7] = { ccc4(150, 60, 170, 225), ccc4(190, 40, 130, 225), ccc4(200, 40, 70, 225),
                 ccc4(160, 20, 30, 225), ccc4(60, 40, 110, 225), ccc4(200, 90, 20, 225), ccc4(20, 140, 140, 225) };
@@ -929,7 +962,9 @@ class ListsPopup : public geode::Popup {
             card->setPosition({ 10.f, y - 15.f });
             m_rows->addChild(card);
             dance(m_rows, m_source < 4 ? 7 + m_source : 10, { 28.f, y - 3.f }, 0.42f, 0.3f + i * 0.04f);
-            auto text = fmt::format("#{}  {}  {}", row.rank, row.name, row.tag);
+            auto idText = row.id > 0 ? fmt::format("ID {}", row.id)
+                : std::string(m_source == 6 && !s_ids.count(row.name) ? "ID loading..." : "No ID");
+            auto text = fmt::format("#{}  {}  ({})  {}", row.rank, row.name, idText, row.tag);
             auto label = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
             label->setAnchorPoint({ 0.f, 0.5f });
             label->setPosition({ 48.f, y });
@@ -938,6 +973,7 @@ class ListsPopup : public geode::Popup {
             makeButton(m_rowMenu, "Play", { 400.f, y }, this, menu_selector(ListsPopup::onPlay), 0.45f)->setTag(m_page * 5 + i);
         }
         say(m_status, count ? fmt::format("Page {}", (m_source < 4 ? m_netPage * 5 : 0) + m_page + 1) : std::string("Nothing loaded"), 0.5f);
+        if (m_source == 6) this->fetchId();
     }
 
     void move(int pages) {
@@ -998,9 +1034,7 @@ class ListsPopup : public geode::Popup {
     void onPlay(CCObject* sender) {
         auto const& row = m_items[static_cast<CCNode*>(sender)->getTag()];
         if (row.id > 0) return openLevelById(row.id);
-        // no ID in the list, so search the game by name
-        auto search = GJSearchObject::create(SearchType::Search, row.name);
-        CCDirector::get()->pushScene(CCTransitionFade::create(0.5f, LevelBrowserLayer::scene(search)));
+        FLAlertLayer::create("No ID", "There is no level ID for this one yet.", "OK")->show();
     }
 
 public:
@@ -1055,7 +1089,7 @@ class ListPopup : public geode::Popup {
         if (!Popup::init(440.f, 300.f, "GJ_square05.png")) return false;
         decorate(m_mainLayer);
         m_buttonMenu->setZOrder(20);
-        this->setTitle("AREDL List v2.0");
+        this->setTitle("AREDL List v2.1");
 
         m_search = input(150.f, "Name", 75.f);
         m_from = input(75.f, "Rank", 183.f);
@@ -1164,7 +1198,7 @@ class ListPopup : public geode::Popup {
             dance(m_rows, 10, { 27.f, y - 3.f }, 0.42f, 0.3f + i * 0.04f);
 
             auto rank = l.legacy ? std::string("Legacy") : fmt::format("#{}", l.position);
-            auto name = this->text(fmt::format("{}  {}", rank, l.name), "bigFont.fnt",
+            auto name = this->text(fmt::format("{}  {}  (ID {})", rank, l.name, l.id), "bigFont.fnt",
                 { 45.f, y + 6.f }, 290.f, 0.45f, m_rows);
             name->setAnchorPoint({ 0.f, 0.5f });
             if (beaten) name->setColor({ 120, 255, 120 });
