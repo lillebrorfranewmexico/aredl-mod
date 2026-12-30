@@ -168,9 +168,9 @@ namespace {
         panel->setPosition({ 6.f, 6.f });
         layer->addChild(panel);
         ccColor3B colors[4] = { { 235, 60, 60 }, { 250, 220, 70 }, { 60, 230, 110 }, { 100, 210, 255 } };
-        for (int i = 4; i < 12; i++) {
+        for (int i = 0; i < 16; i++) {
             auto light = CCLabelBMFont::create(".", "bigFont.fnt");
-            light->setPosition({ 25.f + i * 26.f, 297.f });
+            light->setPosition({ 25.f + i * 26.f, 6.f });
             light->setScale(1.3f);
             light->setColor(colors[i % 4]);
             light->runAction(CCRepeatForever::create(CCSequence::create(
@@ -798,6 +798,8 @@ class ListsPopup : public geode::Popup {
     CCLabelBMFont* m_debug = nullptr;
     int m_source = 0, m_page = 0, m_netPage = 0, m_lo = 0, m_hi = 0, m_generation = 0;
 
+    static inline std::map<std::string, matjson::Value> s_pages;
+
     static constexpr char const* TITLES[7] = { "Easy Demons (GDDL tiers 1-5)", "Medium Demons (GDDL tiers 6-10)",
         "Hard Demons (GDDL tiers 11-15)", "Insane Demons (GDDL tiers 16-20)", "Impossible Levels List", "Challenge List (top 100)", "Spam Challenge List" };
 
@@ -849,60 +851,24 @@ class ListsPopup : public geode::Popup {
         std::sort(m_items.begin(), m_items.end(), [](Row const& a, Row const& b) { return a.rank < b.rank; });
     }
 
-    static std::string ladder(int page) {
-        return fmt::format("https://gdladder.com/api/levels?excludeUnrated=true&sort=rating&sortDirection=asc&limit=25&page={}", page);
+    static std::string ladder(int source, int page) {
+        return fmt::format("https://gdladder.com/api/levels?excludeUnrated=true&minRating={}&maxRating={}&sort=rating&sortDirection=asc&limit=25&page={}",
+            source * 5 + 1, source * 5 + 5, page);
     }
 
     void fail(web::WebResponse const& res) {
         auto body = res.string().unwrapOr("").substr(0, 140);
         std::replace(body.begin(), body.end(), '\n', ' ');
         say(m_status, "Nothing loaded", 0.5f);
+        if (res.code() == 429) return say(m_debug, "The site says slow down. Wait a minute, then tap the tab again.", 0.6f);
         say(m_debug, fmt::format("Screenshot this: {} {}", res.code(), body), 0.6f);
-    }
-
-    // binary search for the first ladder page of the chosen difficulty
-    void seek() {
-        if (m_lo >= m_hi) {
-            m_netPage = std::max(0, m_lo - 1);
-            return this->load(false, true);
-        }
-        int mid = (m_lo + m_hi) / 2;
-        say(m_status, "Finding levels...", 0.5f);
-        auto req = web::WebRequest();
-        req.timeout(asp::Duration::fromSecs(30));
-        m_request.spawn(req.get(ladder(mid)), [this, mid](web::WebResponse res) {
-            if (!res.ok()) return this->fail(res);
-            auto result = res.json();
-            if (!result) return this->fail(res);
-            auto const json = result.unwrap();
-            matjson::Value const& array = json.isArray() ? json : json["levels"].isArray() ? json["levels"] : json["data"];
-            if (!array.isArray()) return this->fail(res);
-            double first = -1;
-            for (auto const& item : array) {
-                first = number(item, { "Rating", "rating" });
-                break;
-            }
-            if (first == 0) return this->fail(res);
-            if (first < 0 || first >= m_source * 5 + 0.5) m_hi = mid;
-            else m_lo = mid + 1;
-            auto self = Ref<ListsPopup>(this);
-            int generation = m_generation;
-            Loader::get()->queueInMainThread([self, generation] {
-                if (generation == self->m_generation) self->seek();
-            });
-        });
     }
 
     void pick(int source) {
         m_generation++;
         m_source = source;
         m_netPage = 0;
-        if (source >= 4) return this->load();
-        m_items.clear();
-        this->refresh();
-        m_lo = 0;
-        m_hi = 800;
-        this->seek();
+        this->load();
     }
 
     void load(bool toEnd = false, bool skipEmpty = false) {
@@ -910,15 +876,26 @@ class ListsPopup : public geode::Popup {
         m_page = 0;
         this->refresh();
         say(m_status, "Loading...", 0.5f);
-        std::string url = m_source < 4 ? ladder(m_netPage)
+        std::string url = m_source < 4 ? ladder(m_source, m_netPage)
             : m_source == 4 ? std::string("https://impossiblelevels.com/api/Levels/details")
             : m_source == 5 ? std::string("https://challengelist.gd/api/v2/demons/listed/?limit=100")
             : std::string("https://thespamchallengelist.pages.dev/data/_list.json");
+        // reuse pages already downloaded, so the sites aren't asked twice
+        auto cached = s_pages.find(url);
+        if (cached != s_pages.end()) {
+            this->parse(cached->second);
+            if (toEnd && !m_items.empty()) m_page = (static_cast<int>(m_items.size()) - 1) / 5;
+            return this->refresh();
+        }
         auto req = web::WebRequest();
         req.timeout(asp::Duration::fromSecs(30));
-        m_request.spawn(req.get(url), [this, toEnd, skipEmpty](web::WebResponse res) {
+        m_request.spawn(req.get(url), [this, toEnd, skipEmpty, url](web::WebResponse res) {
             if (res.ok()) {
-                if (auto json = res.json()) this->parse(json.unwrap());
+                if (auto json = res.json()) {
+                    auto value = json.unwrap();
+                    this->parse(value);
+                    if (!m_items.empty()) s_pages[url] = value;
+                }
             }
             if (skipEmpty && m_items.empty() && res.ok()) {
                 m_netPage++;
@@ -931,7 +908,9 @@ class ListsPopup : public geode::Popup {
             }
             if (toEnd && !m_items.empty()) m_page = (static_cast<int>(m_items.size()) - 1) / 5;
             this->refresh();
-            if (m_items.empty()) this->fail(res);
+            if (!m_items.empty()) return;
+            if (res.ok() && m_netPage > 0) say(m_status, "End of this list, press <", 0.5f);
+            else this->fail(res);
         });
     }
 
@@ -1076,7 +1055,7 @@ class ListPopup : public geode::Popup {
         if (!Popup::init(440.f, 300.f, "GJ_square05.png")) return false;
         decorate(m_mainLayer);
         m_buttonMenu->setZOrder(20);
-        this->setTitle("AREDL List v1.9");
+        this->setTitle("AREDL List v2.0");
 
         m_search = input(150.f, "Name", 75.f);
         m_from = input(75.f, "Rank", 183.f);
