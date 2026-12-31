@@ -8,7 +8,7 @@
     },
     "id": "player.aredl-rank",
     "name": "AREDL Rank",
-    "version": "v2.5.0",
+    "version": "v2.6.0",
     "developer": "Player",
     "description": "Shows an Extreme Demon's AREDL position out of the total, like 1670/1677.",
     "settings": {

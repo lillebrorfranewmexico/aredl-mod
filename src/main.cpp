@@ -1320,22 +1320,20 @@ namespace {
         return out;
     }
 
-    std::vector<int> startsOf(int id) {
-        auto text = Mod::get()->getSavedValue<std::string>(fmt::format("starts-{}", id), std::string());
-        for (auto& c : text) if (c < '0' || c > '9') c = ' ';
-        std::istringstream in(text);
-        std::vector<int> out;
-        int value;
-        while (in >> value) if (value > 0 && value < 100) out.push_back(value);
-        std::sort(out.begin(), out.end());
-        out.erase(std::unique(out.begin(), out.end()), out.end());
-        if (out.size() > 6) out.resize(6);
-        return out;
-    }
-
     void saveAttempt(int id, int start, int end) {
-        // the game's percent can differ a little from the one you typed
-        for (int chosen : startsOf(id)) if (std::abs(start - chosen) <= 3) start = chosen;
+        // tiny differences count as the same start position
+        for (auto const& [known, unused] : runsOf(id)) if (std::abs(start - known) <= 2) start = known;
+
+        std::istringstream in(Mod::get()->getSavedValue<std::string>(fmt::format("reach-{}", id), std::string()));
+        std::vector<int> reach(10, 0);
+        char mark;
+        for (auto& count : reach) if (!(in >> count >> mark)) break;
+        std::string out;
+        for (int i = 0; i < 10; i++) {
+            if (i >= start / 10 && i <= std::min(end, 99) / 10) reach[i]++;
+            out += fmt::format("{},", reach[i]);
+        }
+        Mod::get()->setSavedValue(fmt::format("reach-{}", id), out);
         s_attempts++;
         auto runs = runsOf(id);
         if (end > start && end > runs[start]) {
@@ -1374,38 +1372,47 @@ class PracticePopup : public geode::Popup {
 
     void plan() {
         m_lines->removeAllChildren();
-        std::vector<int> points = { 0 };
-        for (int s : startsOf(m_id)) points.push_back(s);
-        points.push_back(100);
-        int parts = static_cast<int>(points.size()) - 1;
-        if (parts < 2) {
-            this->line("Type your start positions above, like 30, 52, 70", 150.f, { 255, 255, 255 });
+        auto copies = Mod::get()->getSavedValue<std::string>(fmt::format("copies-{}", m_id), std::string());
+        this->line(copies.empty() ? std::string("No start pos copy linked yet") : "Linked copies: " + copies, 188.f, { 150, 210, 255 });
+
+        auto runs = runsOf(m_id);
+        if (runs.empty()) {
+            this->line("Play the level or your copy, and runs show up here", 150.f, { 255, 255, 255 });
             return;
         }
-        auto runs = runsOf(m_id);
-        float y = 178.f;
-        for (int i = 0; i < parts; i++) {
+        // where you die, compared with how often you get there
+        auto died = deathsOf(m_id);
+        std::istringstream in(Mod::get()->getSavedValue<std::string>(fmt::format("reach-{}", m_id), std::string()));
+        char mark;
+        int reached = 0, worstPart = -1, worstDied = 0, worstReached = 0;
+        float worstRate = 0.f;
+        for (int i = 0; i < 10 && (in >> reached >> mark); i++) {
+            if (reached < 3) continue;
+            float rate = static_cast<float>(died[i]) / reached;
+            if (rate > worstRate) { worstRate = rate; worstPart = i; worstDied = died[i]; worstReached = reached; }
+        }
+        this->line(worstPart < 0 ? std::string("Play a few more attempts to find your weak spot")
+            : fmt::format("Struggling most: {}-{}% (died {} of {} times)", worstPart * 10, worstPart * 10 + 10,
+                worstDied, worstReached), 165.f, { 255, 110, 110 });
+
+        // the start positions are whatever you have actually started from
+        std::vector<int> points = { 0 };
+        for (auto const& [start, end] : runs) if (start > 0 && start < 100 && points.size() < 6) points.push_back(start);
+        points.push_back(100);
+        float y = 140.f;
+        int focusA = -1, focusB = 0;
+        float worst = 2.f;
+        for (int i = 0; i + 1 < static_cast<int>(points.size()); i++) {
             int a = points[i], b = points[i + 1], best = std::max(a, runs[a]);
             bool done = best >= b;
             this->line(done ? fmt::format("{}-{}%: done", a, b) : fmt::format("{}-{}%: best so far {}-{}%", a, b, a, best),
                 y, done ? ccColor3B{ 110, 255, 110 } : ccColor3B{ 255, 255, 255 });
-            y -= 17.f;
+            y -= 15.f;
+            float got = static_cast<float>(best - a) / std::max(1, b - a);
+            if (!done && got < worst) { worst = got; focusA = a; focusB = b; }
         }
-        // shortest unfinished runs first, then longer ones
-        for (int length = 1; length <= parts; length++) {
-            int focusA = -1, focusB = 0;
-            float worst = 2.f;
-            for (int i = 0; i + length <= parts; i++) {
-                int a = points[i], b = points[i + length];
-                float got = static_cast<float>(std::max(0, runs[a] - a)) / (b - a);
-                if (got < 1.f && got < worst) { worst = got; focusA = a; focusB = b; }
-            }
-            if (focusA >= 0) {
-                this->line(fmt::format("Practice now: {}-{}%", focusA, focusB), y - 8.f, { 255, 220, 60 });
-                return;
-            }
-        }
-        this->line("You have done it all. Beat it!", y - 8.f, { 255, 220, 60 });
+        this->line(focusA < 0 ? std::string("All parts done. Now link them into longer runs!")
+            : fmt::format("Practice now: {}-{}%", focusA, focusB), 30.f, { 255, 220, 60 });
     }
 
     bool setup(int id, std::string const& name) {
@@ -1416,20 +1423,20 @@ class PracticePopup : public geode::Popup {
         this->setTitle("Practice Plan");
 
         auto title = CCLabelBMFont::create(name.c_str(), "goldFont.fnt");
-        title->setPosition({ 220.f, 245.f });
+        title->setPosition({ 220.f, 247.f });
         title->limitLabelWidth(380.f, 0.6f, 0.1f);
         m_mainLayer->addChild(title);
 
-        m_input = TextInput::create(260.f, "Start positions: 30, 52, 70");
-        m_input->setFilter("0123456789, ");
-        m_input->setString(Mod::get()->getSavedValue<std::string>(fmt::format("starts-{}", id), std::string()));
-        m_input->setPosition({ 180.f, 213.f });
+        m_input = TextInput::create(220.f, "Start pos copy level ID");
+        m_input->setFilter("0123456789");
+        m_input->setPosition({ 165.f, 218.f });
         m_mainLayer->addChild(m_input);
 
         auto menu = CCMenu::create();
         menu->setPosition(CCPointZero);
         m_mainLayer->addChild(menu);
-        makeButton(menu, "Save", { 355.f, 213.f }, this, menu_selector(PracticePopup::onSave));
+        makeButton(menu, "Link", { 310.f, 218.f }, this, menu_selector(PracticePopup::onLink));
+        makeButton(menu, "Play copy", { 385.f, 218.f }, this, menu_selector(PracticePopup::onPlay), 0.45f);
 
         m_lines = CCNode::create();
         m_mainLayer->addChild(m_lines, 7);
@@ -1437,10 +1444,24 @@ class PracticePopup : public geode::Popup {
         return true;
     }
 
-    void onSave(CCObject*) {
+    void onLink(CCObject*) {
         std::string typed = std::string(m_input->getString());
-        Mod::get()->setSavedValue(fmt::format("starts-{}", m_id), typed);
+        int copy = std::atoi(typed.c_str());
+        if (copy <= 0) return;
+        Mod::get()->setSavedValue(fmt::format("link-{}", copy), m_id);
+        Mod::get()->setSavedValue(fmt::format("copy-{}", m_id), copy);
+        auto key = fmt::format("copies-{}", m_id);
+        auto copies = Mod::get()->getSavedValue<std::string>(key, std::string());
+        if (copies.find(std::to_string(copy)) == std::string::npos) {
+            Mod::get()->setSavedValue(key, copies + std::to_string(copy) + " ");
+        }
         this->plan();
+    }
+
+    void onPlay(CCObject*) {
+        int copy = Mod::get()->getSavedValue<int>(fmt::format("copy-{}", m_id), 0);
+        if (copy > 0) openLevelById(copy);
+        else FLAlertLayer::create("No copy", "Type the ID and press Link first.", "OK")->show();
     }
 
 public:
@@ -1672,7 +1693,7 @@ class ListPopup : public geode::Popup {
         if (!Popup::init(440.f, 300.f, "GJ_square05.png")) return false;
         decorate(m_mainLayer);
         m_buttonMenu->setZOrder(20);
-        this->setTitle("AREDL v2.5");
+        this->setTitle("AREDL v2.6");
 
         m_search = input(150.f, "Name", 75.f);
         m_from = input(75.f, "Rank", 183.f);
@@ -2035,8 +2056,18 @@ class $modify(AredlPlayLayer, PlayLayer) {
         int start = 0;
     };
 
-    bool tracked() {
-        return m_level && m_level->m_stars.value() == 10 && !m_level->isPlatformer() && !m_isPracticeMode;
+    // which goal does this attempt belong to? 0 means don't track
+    int goal() {
+        if (!m_level || m_level->isPlatformer() || m_isPracticeMode) return 0;
+        int id = m_level->m_levelID.value();
+        int original = static_cast<int>(m_level->m_originalLevel);
+        for (int candidate : { id, original }) {
+            if (candidate <= 0) continue;
+            int linked = Mod::get()->getSavedValue<int>(fmt::format("link-{}", candidate), 0);
+            if (linked > 0) return linked;
+            if (isFavorite(candidate)) return candidate;
+        }
+        return m_level->m_stars.value() == 10 ? id : 0;
     }
 
     void resetLevel() {
@@ -2047,13 +2078,13 @@ class $modify(AredlPlayLayer, PlayLayer) {
     void destroyPlayer(PlayerObject* player, GameObject* object) {
         bool wasDead = player && player->m_isDead;
         PlayLayer::destroyPlayer(player, object);
-        if (!wasDead && player == m_player1 && player->m_isDead && this->tracked()) {
-            saveAttempt(m_level->m_levelID.value(), m_fields->start, static_cast<int>(this->getCurrentPercent()));
+        if (!wasDead && player == m_player1 && player->m_isDead && this->goal()) {
+            saveAttempt(this->goal(), m_fields->start, static_cast<int>(this->getCurrentPercent()));
         }
     }
 
     void levelComplete() {
-        if (this->tracked()) saveAttempt(m_level->m_levelID.value(), m_fields->start, 100);
+        if (this->goal()) saveAttempt(this->goal(), m_fields->start, 100);
         PlayLayer::levelComplete();
     }
 };
