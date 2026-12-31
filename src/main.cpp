@@ -14,6 +14,7 @@
 #include <sstream>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/ui/Notification.hpp>
+#include <Geode/ui/LazySprite.hpp>
 #include <random>
 
 using namespace geode::prelude;
@@ -421,9 +422,25 @@ class GachaPopup : public geode::Popup {
         return node;
     }
 
+    void flipSound() { FMODAudioEngine::sharedEngine()->playEffect("gold02.ogg"); }
+
+    static CCNode* rays(ccColor4B color) {
+        auto node = CCNode::create();
+        color.a = 70;
+        for (int i = 0; i < 12; i++) {
+            auto arm = CCNode::create();
+            arm->setRotation(i * 30.f);
+            box(arm, color, -6.f, 0.f, 12.f, 135.f);
+            node->addChild(arm);
+        }
+        node->runAction(CCRepeatForever::create(CCRotateBy::create(8.f, 360.f)));
+        return node;
+    }
+
     void idle() {
         m_stage->removeAllChildren();
         m_cards->removeAllChildren();
+        m_stage->addChild(rays(ccc4(180, 90, 255, 255)), -1);
         for (int i = -3; i < 0; i++) m_stage->addChild(packNode(i * 14.f, i * 7.f));
         for (int i = 3; i > 0; i--) m_stage->addChild(packNode(i * 14.f, i * 7.f));
         auto front = packNode(0.f, 0.f);
@@ -454,6 +471,14 @@ class GachaPopup : public geode::Popup {
             card->addChild(face);
             text(card, fmt::format("#{}", p.level.position), "goldFont.fnt", { 38.f, 99.f }, 64.f, 0.55f);
             dance(card, 10, { 38.f, 70.f }, 0.65f, 0.4f + i * 0.05f);
+            // the face stays underneath if there is no picture
+            auto thumb = LazySprite::create({ 68.f, 38.f }, false);
+            thumb->setAutoResize(true);
+            thumb->setPosition({ 38.f, 70.f });
+            thumb->loadFromUrl(fmt::format("https://levelthumbs.prevter.me/thumbnail/{}/small", p.level.id));
+            card->addChild(thumb, 8);
+            this->runAction(CCSequence::create(CCDelayTime::create(i * 0.18f),
+                CCCallFunc::create(this, callfunc_selector(GachaPopup::flipSound)), nullptr));
             text(card, p.level.name, "bigFont.fnt", { 38.f, 40.f }, 66.f, 0.4f);
             text(card, NAMES[tier], "bigFont.fnt", { 38.f, 24.f }, 62.f, 0.3f);
             auto badge = p.fresh ? std::string(p.holo ? "NEW HOLO" : "NEW") : std::string(p.holo ? "HOLO" : "");
@@ -511,6 +536,7 @@ class GachaPopup : public geode::Popup {
         });
         auto line = fmt::format("{} packs: {} new, {} holo. Best 5 shown, tap to play", amount, fresh, holo);
         m_busy = true;
+        FMODAudioEngine::sharedEngine()->playEffect("playSound_01.ogg");
         this->idle();
         m_summary->setString("Opening...");
         m_line = line;
@@ -527,6 +553,19 @@ class GachaPopup : public geode::Popup {
         m_busy = false;
         m_stage->setPosition({ 220.f, 155.f });
         this->showCards(m_pulled);
+        int best = rarity(m_pulled.front().level.position);
+        m_stage->addChild(rays(colorOf(best)), -1);
+        FMODAudioEngine::sharedEngine()->playEffect(best >= 3 ? "achievement_01.ogg" : "chestOpen01.ogg");
+        for (int i = 0; i < 12 + best * 10; i++) {
+            auto star = CCSprite::createWithSpriteFrameName("GJ_bigStar_001.png");
+            if (!star) break;
+            float angle = i * 2.4f;
+            star->setScale(0.2f + (i % 3) * 0.1f);
+            star->runAction(CCMoveBy::create(0.9f, { std::cos(angle) * 210.f, std::sin(angle) * 130.f }));
+            star->runAction(CCRotateBy::create(0.9f, 360.f));
+            star->runAction(CCFadeOut::create(1.2f));
+            m_stage->addChild(star, 8);
+        }
         m_summary->setString(m_line.c_str());
         m_summary->limitLabelWidth(400.f, 0.5f, 0.1f);
         auto flash = CCLayerColor::create(ccc4(255, 255, 255, 210), 428.f, 180.f);
@@ -1281,7 +1320,22 @@ namespace {
         return out;
     }
 
+    std::vector<int> startsOf(int id) {
+        auto text = Mod::get()->getSavedValue<std::string>(fmt::format("starts-{}", id), std::string());
+        for (auto& c : text) if (c < '0' || c > '9') c = ' ';
+        std::istringstream in(text);
+        std::vector<int> out;
+        int value;
+        while (in >> value) if (value > 0 && value < 100) out.push_back(value);
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+        if (out.size() > 6) out.resize(6);
+        return out;
+    }
+
     void saveAttempt(int id, int start, int end) {
+        // the game's percent can differ a little from the one you typed
+        for (int chosen : startsOf(id)) if (std::abs(start - chosen) <= 3) start = chosen;
         s_attempts++;
         auto runs = runsOf(id);
         if (end > start && end > runs[start]) {
@@ -1305,6 +1359,102 @@ namespace {
     }
 }
 
+class PracticePopup : public geode::Popup {
+    TextInput* m_input = nullptr;
+    CCNode* m_lines = nullptr;
+    int m_id = 0;
+
+    void line(std::string const& value, float y, ccColor3B color) {
+        auto label = CCLabelBMFont::create(value.c_str(), "bigFont.fnt");
+        label->setPosition({ 220.f, y });
+        label->limitLabelWidth(390.f, 0.42f, 0.1f);
+        label->setColor(color);
+        m_lines->addChild(label);
+    }
+
+    void plan() {
+        m_lines->removeAllChildren();
+        std::vector<int> points = { 0 };
+        for (int s : startsOf(m_id)) points.push_back(s);
+        points.push_back(100);
+        int parts = static_cast<int>(points.size()) - 1;
+        if (parts < 2) {
+            this->line("Type your start positions above, like 30, 52, 70", 150.f, { 255, 255, 255 });
+            return;
+        }
+        auto runs = runsOf(m_id);
+        float y = 178.f;
+        for (int i = 0; i < parts; i++) {
+            int a = points[i], b = points[i + 1], best = std::max(a, runs[a]);
+            bool done = best >= b;
+            this->line(done ? fmt::format("{}-{}%: done", a, b) : fmt::format("{}-{}%: best so far {}-{}%", a, b, a, best),
+                y, done ? ccColor3B{ 110, 255, 110 } : ccColor3B{ 255, 255, 255 });
+            y -= 17.f;
+        }
+        // shortest unfinished runs first, then longer ones
+        for (int length = 1; length <= parts; length++) {
+            int focusA = -1, focusB = 0;
+            float worst = 2.f;
+            for (int i = 0; i + length <= parts; i++) {
+                int a = points[i], b = points[i + length];
+                float got = static_cast<float>(std::max(0, runs[a] - a)) / (b - a);
+                if (got < 1.f && got < worst) { worst = got; focusA = a; focusB = b; }
+            }
+            if (focusA >= 0) {
+                this->line(fmt::format("Practice now: {}-{}%", focusA, focusB), y - 8.f, { 255, 220, 60 });
+                return;
+            }
+        }
+        this->line("You have done it all. Beat it!", y - 8.f, { 255, 220, 60 });
+    }
+
+    bool setup(int id, std::string const& name) {
+        if (!Popup::init(440.f, 300.f, "GJ_square05.png")) return false;
+        m_id = id;
+        decorate(m_mainLayer);
+        m_buttonMenu->setZOrder(20);
+        this->setTitle("Practice Plan");
+
+        auto title = CCLabelBMFont::create(name.c_str(), "goldFont.fnt");
+        title->setPosition({ 220.f, 245.f });
+        title->limitLabelWidth(380.f, 0.6f, 0.1f);
+        m_mainLayer->addChild(title);
+
+        m_input = TextInput::create(260.f, "Start positions: 30, 52, 70");
+        m_input->setFilter("0123456789, ");
+        m_input->setString(Mod::get()->getSavedValue<std::string>(fmt::format("starts-{}", id), std::string()));
+        m_input->setPosition({ 180.f, 213.f });
+        m_mainLayer->addChild(m_input);
+
+        auto menu = CCMenu::create();
+        menu->setPosition(CCPointZero);
+        m_mainLayer->addChild(menu);
+        makeButton(menu, "Save", { 355.f, 213.f }, this, menu_selector(PracticePopup::onSave));
+
+        m_lines = CCNode::create();
+        m_mainLayer->addChild(m_lines, 7);
+        this->plan();
+        return true;
+    }
+
+    void onSave(CCObject*) {
+        std::string typed = std::string(m_input->getString());
+        Mod::get()->setSavedValue(fmt::format("starts-{}", m_id), typed);
+        this->plan();
+    }
+
+public:
+    static PracticePopup* create(int id, std::string const& name) {
+        auto popup = new PracticePopup;
+        if (popup->setup(id, name)) {
+            popup->autorelease();
+            return popup;
+        }
+        delete popup;
+        return nullptr;
+    }
+};
+
 class GoalsPopup : public geode::Popup {
     async::TaskHolder<web::WebResponse> m_request;
     CCNode* m_rows = nullptr;
@@ -1324,7 +1474,7 @@ class GoalsPopup : public geode::Popup {
             auto label = CCLabelBMFont::create(lines[n].c_str(), n == 0 ? "bigFont.fnt" : "chatFont.fnt");
             label->setAnchorPoint({ 0.f, 0.5f });
             label->setPosition({ 18.f, n == 0 ? y + 7.f : y - 8.f });
-            label->limitLabelWidth(230.f, n == 0 ? 0.45f : 0.55f, 0.1f);
+            label->limitLabelWidth(218.f, n == 0 ? 0.45f : 0.55f, 0.1f);
             m_rows->addChild(label);
         }
     }
@@ -1358,10 +1508,11 @@ class GoalsPopup : public geode::Popup {
             for (auto const& [a, b] : runs) if (b - a > longest) { longest = b - a; from = a; }
             this->row(i, m_items[index].second + rank, fmt::format("ID {}   Best {}%   Longest run {}-{}%",
                 id, std::max(runs[0], bestPercent(id)), from, from + longest));
-            this->button("Stats", 270.f, i, index, menu_selector(GoalsPopup::onStats));
-            this->button("Stones", 320.f, i, index, menu_selector(GoalsPopup::onStones));
-            this->button("Play", 370.f, i, index, menu_selector(GoalsPopup::onPlay));
-            this->button("X", 413.f, i, index, menu_selector(GoalsPopup::onRemove));
+            this->button("Practice", 262.f, i, index, menu_selector(GoalsPopup::onPractice));
+            this->button("Stats", 307.f, i, index, menu_selector(GoalsPopup::onStats));
+            this->button("Stones", 348.f, i, index, menu_selector(GoalsPopup::onStones));
+            this->button("Play", 390.f, i, index, menu_selector(GoalsPopup::onPlay));
+            this->button("X", 420.f, i, index, menu_selector(GoalsPopup::onRemove));
         }
     }
 
@@ -1445,6 +1596,10 @@ class GoalsPopup : public geode::Popup {
     void onNext(CCObject*) { m_page++; this->refresh(); }
     void onBack(CCObject*) { this->refresh(); }
     void onPlay(CCObject* s) { openLevelById(m_items[static_cast<CCNode*>(s)->getTag()].first); }
+    void onPractice(CCObject* s) {
+        auto const& item = m_items[static_cast<CCNode*>(s)->getTag()];
+        PracticePopup::create(item.first, item.second)->show();
+    }
     void onStepPlay(CCObject* s) { openLevelById(static_cast<CCNode*>(s)->getTag()); }
     void onStones(CCObject* s) { this->later(m_items[static_cast<CCNode*>(s)->getTag()].first); }
     void onRemove(CCObject* s) {
@@ -1517,7 +1672,7 @@ class ListPopup : public geode::Popup {
         if (!Popup::init(440.f, 300.f, "GJ_square05.png")) return false;
         decorate(m_mainLayer);
         m_buttonMenu->setZOrder(20);
-        this->setTitle("AREDL v2.4");
+        this->setTitle("AREDL v2.5");
 
         m_search = input(150.f, "Name", 75.f);
         m_from = input(75.f, "Rank", 183.f);
