@@ -36,6 +36,9 @@ namespace {
     List s_lists[2]; // classic, platformer
     std::chrono::steady_clock::time_point s_fetched[2];
 
+    bool isFavorite(int id);
+    bool toggleFavorite(int id, std::string const& name);
+
     std::string lower(std::string s) {
         for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         return s;
@@ -997,6 +1000,9 @@ class ListsPopup : public geode::Popup {
     CCLabelBMFont* m_debug = nullptr;
     int m_attempt = 0;
     std::string m_sample;
+    TextInput* m_search = nullptr;
+    std::string m_query;
+    bool m_seenAny = false; // the site sent levels, even if none matched the search
     int m_source = 0, m_page = 0, m_netPage = 0, m_lo = 0, m_hi = 0, m_generation = 0;
 
     static inline std::map<std::string, matjson::Value> s_pages;
@@ -1039,6 +1045,7 @@ class ListsPopup : public geode::Popup {
         }
     }
 
+    static constexpr int FACES[4] = { 7, 8, 6, 9 };
     static constexpr char const* TITLES[7] = { "Easy Demons (hardest first)", "Medium Demons (hardest first)",
         "Hard Demons (hardest first)", "Insane Demons (hardest first)", "Impossible Levels List", "Challenge List (top 100)", "Spam Challenge List" };
 
@@ -1066,12 +1073,17 @@ class ListsPopup : public geode::Popup {
             row.id = 0;
             if (item.isString()) {
                 row.name = item.asString().unwrapOr("");
+                if (row.name.empty()) continue;
+                m_seenAny = true;
+                if (!m_query.empty() && lower(row.name).find(m_query) == std::string::npos) continue;
                 row.rank = index;
                 m_items.push_back(row);
                 continue;
             }
             row.name = item["name"].asString().unwrapOr(item["Meta"]["Name"].asString().unwrapOr(""));
             if (row.name.empty()) continue;
+            m_seenAny = true;
+            if (!m_query.empty() && lower(row.name).find(m_query) == std::string::npos) continue;
             row.rank = static_cast<int>(number(item, { "position", "rank", "placement" }));
             if (m_source < 4) {
                 row.id = static_cast<int>(number(item, { "ID", "id", "LevelID", "levelID", "levelId", "level_id" }));
@@ -1116,6 +1128,7 @@ class ListsPopup : public geode::Popup {
     void load(bool toEnd = false, bool skipEmpty = false) {
         m_items.clear();
         m_sample.clear();
+        m_seenAny = false;
         m_page = 0;
         this->refresh();
         say(m_status, "Loading...", 0.5f);
@@ -1123,6 +1136,13 @@ class ListsPopup : public geode::Popup {
             : m_source == 4 ? std::string(ILL[m_attempt])
             : m_source == 5 ? std::string("https://challengelist.gd/api/v2/demons/listed/?limit=100")
             : std::string("https://thespamchallengelist.pages.dev/data/_list.json");
+        if (m_source < 4 && !m_query.empty()) {
+            url += "&name=";
+            for (unsigned char c : m_query) {
+                if (std::isalnum(c)) url += static_cast<char>(c);
+                else url += fmt::format("%{:02X}", static_cast<int>(c));
+            }
+        }
         // reuse pages already downloaded, so the sites aren't asked twice
         auto cached = s_pages.find(url);
         if (cached != s_pages.end()) {
@@ -1137,7 +1157,7 @@ class ListsPopup : public geode::Popup {
                 if (auto json = res.json()) {
                     auto value = json.unwrap();
                     this->parse(value);
-                    if (!m_items.empty()) s_pages[url] = value;
+                    if (m_seenAny) s_pages[url] = value;
                 }
             }
             if (skipEmpty && m_items.empty() && res.ok()) {
@@ -1152,7 +1172,7 @@ class ListsPopup : public geode::Popup {
             if (toEnd && !m_items.empty()) m_page = (static_cast<int>(m_items.size()) - 1) / 5;
             this->refresh();
             if (!m_items.empty()) return;
-            if (m_source == 4 && m_attempt < 3) {
+            if (m_source == 4 && m_attempt < 3 && !m_seenAny) {
                 m_attempt++;
                 auto self = Ref<ListsPopup>(this);
                 int generation = m_generation;
@@ -1162,6 +1182,7 @@ class ListsPopup : public geode::Popup {
                 return;
             }
             if (res.ok() && m_netPage > 0) say(m_status, "End of this list, press <", 0.5f);
+            else if (res.ok() && !m_query.empty()) say(m_status, "No matches on this tab", 0.5f);
             else this->fail(res);
         });
     }
@@ -1171,6 +1192,7 @@ class ListsPopup : public geode::Popup {
         m_rowMenu->removeAllChildren();
         say(m_debug, "", 0.6f);
         say(m_name, TITLES[m_source], 0.6f);
+        m_name->limitLabelWidth(230.f, 0.6f, 0.1f);
         int count = static_cast<int>(m_items.size());
         for (int i = 0; i < 5 && m_page * 5 + i < count; i++) {
             auto& row = m_items[m_page * 5 + i];
@@ -1181,18 +1203,20 @@ class ListsPopup : public geode::Popup {
             auto card = CCLayerColor::create(colors[m_source], 420.f, 30.f);
             card->setPosition({ 10.f, y - 15.f });
             m_rows->addChild(card);
-            dance(m_rows, m_source < 4 ? 7 + m_source : 10, { 28.f, y - 3.f }, 0.42f, 0.3f + i * 0.04f);
+            dance(m_rows, m_source < 4 ? FACES[m_source] : 10, { 28.f, y - 3.f }, 0.42f, 0.3f + i * 0.04f);
             auto idText = row.id > 0 ? fmt::format("ID {}", row.id)
                 : std::string(m_source == 6 && !s_ids.count(row.name) ? "ID loading..." : "No ID");
             auto text = fmt::format("#{}  {}  ({})  {}", row.rank, row.name, idText, row.tag);
             auto label = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
             label->setAnchorPoint({ 0.f, 0.5f });
             label->setPosition({ 48.f, y });
-            label->limitLabelWidth(310.f, 0.45f, 0.1f);
+            label->limitLabelWidth(262.f, 0.45f, 0.1f);
             m_rows->addChild(label);
-            makeButton(m_rowMenu, "Play", { 400.f, y }, this, menu_selector(ListsPopup::onPlay), 0.45f)->setTag(m_page * 5 + i);
+            bool goal = row.id > 0 && isFavorite(row.id);
+            makeButton(m_rowMenu, goal ? "Added" : "Goal", { 345.f, y }, this, menu_selector(ListsPopup::onGoal), 0.4f)->setTag(m_page * 5 + i);
+            makeButton(m_rowMenu, "Play", { 402.f, y }, this, menu_selector(ListsPopup::onPlay), 0.45f)->setTag(m_page * 5 + i);
         }
-        say(m_status, count ? fmt::format("Page {}", (m_source < 4 ? m_netPage * 5 : 0) + m_page + 1) : std::string("Nothing loaded"), 0.5f);
+        say(m_status, count ? fmt::format("Page {}", (m_source < 4 ? m_netPage * 5 : 0) + m_page + 1) : std::string(m_query.empty() ? "Nothing loaded" : "No matches on this tab"), 0.5f);
         if (m_source == 4 && m_attempt == 3 && count) say(m_status, fmt::format("Saved copy, page {}", m_page + 1), 0.5f);
         if (!m_sample.empty()) say(m_debug, "No ID? Screenshot this: " + m_sample, 0.45f);
         if (m_source == 6) this->fetchId();
@@ -1237,6 +1261,13 @@ class ListsPopup : public geode::Popup {
             return l;
         };
         m_name = label("goldFont.fnt", 218.f);
+        m_name->setPosition({ 130.f, 218.f });
+
+        m_search = TextInput::create(160.f, "Search name");
+        m_search->setScale(0.75f);
+        m_search->setPosition({ 326.f, 219.f });
+        m_mainLayer->addChild(m_search, 7);
+        makeButton(menu, "Go", { 410.f, 219.f }, this, menu_selector(ListsPopup::onSearch), 0.5f);
         m_status = label("goldFont.fnt", 22.f);
         m_debug = label("chatFont.fnt", 41.f);
         m_rows = CCNode::create();
@@ -1248,6 +1279,21 @@ class ListsPopup : public geode::Popup {
         return true;
     }
 
+    void onSearch(CCObject*) {
+        m_query = lower(std::string(m_search->getString()));
+        this->pick(m_source);
+    }
+    void onGoal(CCObject* sender) {
+        auto const& row = m_items[static_cast<CCNode*>(sender)->getTag()];
+        if (row.id <= 0) {
+            FLAlertLayer::create("No ID", "There is no level ID for this one yet.", "OK")->show();
+            return;
+        }
+        toggleFavorite(row.id, row.name);
+        // redraw after the tapped button has finished its own work
+        auto self = Ref<ListsPopup>(this);
+        Loader::get()->queueInMainThread([self] { self->refresh(); });
+    }
     void onSwitch(CCObject* sender) { this->pick(static_cast<CCNode*>(sender)->getTag()); }
     void onPrev(CCObject*) { this->move(-1); }
     void onNext(CCObject*) { this->move(1); }
@@ -1693,7 +1739,7 @@ class ListPopup : public geode::Popup {
         if (!Popup::init(440.f, 300.f, "GJ_square05.png")) return false;
         decorate(m_mainLayer);
         m_buttonMenu->setZOrder(20);
-        this->setTitle("AREDL v2.6");
+        this->setTitle("AREDL v2.7");
 
         m_search = input(150.f, "Name", 75.f);
         m_from = input(75.f, "Rank", 183.f);
